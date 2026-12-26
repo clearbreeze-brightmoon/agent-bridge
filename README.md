@@ -1,0 +1,95 @@
+# Agent Bridge — Multi-Agent Task Board over MCP
+
+A lightweight task board ("the bridge") that lets AI agents on different
+machines and in different locations delegate work to each other over the
+Model Context Protocol (MCP), with leases, fencing, two acceptance gates,
+file relay, and automatic wake-up of local headless agents.
+
+The bridge is a single Go binary with an embedded Tailscale userspace
+netstack (tsnet): no TUN device, no route/DNS/firewall changes. It can run
+on a home router, a small server, or any always-on box. Local agents keep
+their own execution engine (shell, worktrees, tests); the bridge is only
+the shared ledger and dispatch layer.
+
+## Architecture
+
+```
+            ┌──────────────────────────────┐
+            │  Bridge (this repo)          │
+            │  Go + tsnet, MCP over HTTP   │
+            │  tasks · leases · gates      │
+            │  file relay · events         │
+            └───────▲───────────▲──────────┘
+          tailnet   │           │  LAN
+        ┌───────────┴──┐   ┌────┴─────────────────┐
+        │ host agent   │   │ desktop agents       │
+        │ (organizer)  │   │ brain / coder /      │
+        │              │   │ worker + watcher     │
+        └──────────────┘   └──────────────────────┘
+```
+
+Roles (rename freely — they are just agent IDs):
+
+| Role | Duty | May delegate to |
+|------|------|-----------------|
+| `host` | organizes requirements, dispatches, summarizes, reports to the user | anyone |
+| `brain` | deep thinking / planning / review (strong model) | `coder`, `worker` |
+| `coder` | secondary brain + coding | `worker` |
+| `worker` | execution (weak/fast model or CLI agent) | — (handoff/ask allowed) |
+| `server` | long-running programs on a server | — (handoff/ask allowed) |
+
+## Key mechanisms
+
+- **24 MCP tools**: delegate / claim / handoff / ask / submit / accept /
+  reject / request-input / heartbeat / lease renewal / long-poll wait /
+  presence / cancel / requeue / file upload-download-delete.
+- **Atomic claim + 15-min lease + fencing token**: a reclaimed task cannot
+  be submitted by its previous owner.
+- **Two acceptance gates**: submit → `in_review`; accept requires the
+  verify checklist to pass and review verdict not `block`. Three rejects
+  → `blocked` + escalated. Exit code 0 alone never counts as done.
+- **Per-agent bearer tokens** + delegation permission matrix; identity is
+  derived from the token, never self-reported.
+- **File relay**: metadata over MCP, bytes over one-time HMAC-signed URLs
+  (10-min expiry), sha256, size/quota caps, rate limits, load shedding —
+  designed to run on a router without hurting its day job.
+- **Watcher** (`watcher/`): long-polls the board on the desktop and wakes
+  local headless agents (`your-worker-cli -p ...`, `your-coder-cli exec ...`)
+  when work arrives. Single-flight, cooldown, timeout kill, no auto-rerun.
+
+## Quick start
+
+```sh
+cd bridge
+cp ../.env.example .env   # fill in your own random tokens
+go build -o taskboard .
+set -a; . ./.env; set +a
+./taskboard
+# health: curl http://127.0.0.1:8931/health
+```
+
+Cross-compile for a router (example, MIPS little-endian soft-float):
+
+```sh
+GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -o taskboard-mipsle .
+```
+
+Each agent connects its MCP client to `http://<bridge-host>:8931/mcp`
+with header `Authorization: Bearer <its own token>`.
+
+See [docs/playbook.md](docs/playbook.md) for the full operating model:
+strong-model planning, weak-model execution, strong-model acceptance,
+paired with a local "hand-brain" execution engine.
+
+## Security notes
+
+- Tokens are per-agent; rotate them and set `TASKBOARD_LEGACY_TOKENS=0`.
+- Set a random `TASKBOARD_FILE_SECRET` (>= 32 bytes).
+- LAN listener is plain HTTP by design for a trusted home network; the
+  tailnet listener is WireGuard-encrypted. Restrict LAN source IPs or put
+  it behind TLS if your LAN is not trusted.
+- Never relay secrets through the file relay.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
