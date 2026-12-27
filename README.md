@@ -1,6 +1,6 @@
 # Agent Bridge — Multi-Agent Task Board over MCP
 
-Version: 0.3.1
+Version: 0.4.3
 
 A lightweight task board ("the bridge") that lets AI agents on different
 machines and in different locations delegate work to each other over the
@@ -42,9 +42,34 @@ Roles (rename freely — they are just agent IDs):
 
 ## Key mechanisms
 
-- **24 MCP tools**: delegate / claim / handoff / ask / submit / accept /
+- **28 MCP tools**: delegate / claim / handoff / ask / submit / accept /
   reject / request-input / heartbeat / lease renewal / long-poll wait /
-  presence / cancel / requeue / file upload-download-delete.
+  presence / cancel / requeue / file upload-download-delete /
+  progress reporting / cooperative steering.
+- **Configurable roster**: the five seed roles are defaults, not code.
+  Add agents, delegation rows, and steer roles purely via env
+  (`TASKBOARD_AGENTS`, `TASKBOARD_DELEGATE_<ID>`, `TASKBOARD_STEER_AGENTS`).
+- **Progress + cooperative steering**: executors `report_progress` at
+  milestones (memory-only, merged at 30s/task, visible in list/get);
+  the creator or a strong-model role `steer_task`s a correction into
+  the task's steer box and the executor reads it with `check_steer` at
+  its next milestone. Headless executors have no live session to
+  interrupt, so this is a mailbox with ack states, not an injection.
+  Progress is memory-only; steer is durable via an append-only log
+  (at-least-once delivery, ack deletes, 24h expiry, compaction at
+  256KiB — a few MB/day worst case, inside the router eMMC budget).
+  `steer_task` accepts an `idempotency_key`: retries dedupe in-box
+  and for 24h after ack (tombstones survive restart/compaction);
+  ack only after applying — see the contract in the playbook.
+- **Ledger durability**: atomic tmp+fsync+rename saves with directory
+  fsync, serialized, two previous generations kept as
+  `tasks.json.bak` / `.bak2` by rename (zero extra writes), embedded
+  SHA-256 checksum + generation counter detect torn writes that
+  still parse; a corrupt/missing ledger auto-restores newest-first.
+  A single-instance flock refuses a second board on one ledger.
+- **`taskboard doctor`**: validates env config schema, prints the
+  roster/delegation matrix/steer roles and ledger/backup/steer-log
+  health; exits nonzero on error (upgrade scripts can gate on it).
 - **Atomic claim + 15-min lease + fencing token**: a reclaimed task cannot
   be submitted by its previous owner.
 - **Two acceptance gates**: submit → `in_review`; accept requires the
