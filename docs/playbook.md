@@ -1,5 +1,7 @@
 # Playbook: Bridge + Local Hand-Brain Engine
 
+Applies to bridge version 0.3.1.
+
 How to run a multi-agent system where a strong model plans, weaker/faster
 models execute, and the strong model accepts — across machines and
 locations.

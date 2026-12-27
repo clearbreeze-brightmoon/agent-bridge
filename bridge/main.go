@@ -29,7 +29,7 @@ import (
 	"tailscale.com/tsnet"
 )
 
-const version = "3.1.0"
+const version = "0.3.1"
 
 // maxMCPBody caps /mcp request bodies (S-06): metadata only, file bytes
 // move over /files/, so 1MiB is generous and stops DB-bloat DoS.
@@ -63,7 +63,7 @@ type Task struct {
 	ClaimedBy    *string                `json:"claimed_by"`
 	ClaimedAt    *string                `json:"claimed_at"`
 	Receipt      map[string]interface{} `json:"receipt"`
-	// v3 fields (all optional; v2 data loads unchanged)
+	// delegation fields (all optional; older data loads unchanged)
 	Kind             string                 `json:"kind,omitempty"` // delegate|ask
 	CreatedBy        string                 `json:"created_by,omitempty"`
 	ParentID         string                 `json:"parent_id,omitempty"`
@@ -171,7 +171,7 @@ func callTool(name string, args map[string]interface{}, agent, host string) (int
 	case "upload_file", "list_files", "download_file", "delete_file":
 		return callFileTool(name, args, agent, host)
 	}
-	return callV3Tool(name, args, agent)
+	return callDelegationTool(name, args, agent)
 }
 
 func randomHex(n int) string {
@@ -197,14 +197,14 @@ var tools = []map[string]interface{}{
 		"inputSchema": map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 			"task_id": map[string]interface{}{"type": "string"}},
 			"required": []string{"task_id"}}},
-	{"name": "submit_receipt", "description": "v2 compat: owner (or host) submits receipt directly as done/blocked/failed from a non-terminal status (skips in_review). Prefer submit_result + accept_task two-gate flow. evidence must be verifiable proof.",
+	{"name": "submit_receipt", "description": "legacy compat: owner (or host) submits receipt directly as done/blocked/failed from a non-terminal status (skips in_review). Prefer submit_result + accept_task two-gate flow. evidence must be verifiable proof.",
 		"inputSchema": map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 			"task_id": map[string]interface{}{"type": "string"},
 			"status":  map[string]interface{}{"type": "string", "enum": []string{"done", "blocked", "failed"}},
 			"result":  map[string]interface{}{"type": "string"}, "evidence": map[string]interface{}{"type": "string"},
 			"unfinished": map[string]interface{}{"type": "string"}},
 			"required": []string{"task_id", "status", "result", "evidence"}}},
-	{"name": "create_task", "description": "Alias of delegate_task (v2 compat). Graded delegation by duty boundary; expected_output required (acceptance accepted as fallback).",
+	{"name": "create_task", "description": "Alias of delegate_task (legacy compat). Graded delegation by duty boundary; expected_output required (acceptance accepted as fallback).",
 		"inputSchema": map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 			"title": map[string]interface{}{"type": "string"}, "assignee": map[string]interface{}{"type": "string", "enum": agentIDs},
 			"instructions": map[string]interface{}{"type": "string"}, "constraints": map[string]interface{}{"type": "string"},
@@ -297,7 +297,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	case "ping":
 		result = map[string]interface{}{}
 	case "tools/list":
-		result = map[string]interface{}{"tools": append(append(append([]map[string]interface{}{}, tools...), v3Tools...), fileTools...)}
+		result = map[string]interface{}{"tools": append(append(append([]map[string]interface{}{}, tools...), delegationTools...), fileTools...)}
 	case "tools/call":
 		var params struct {
 			Name      string                 `json:"name"`
@@ -351,7 +351,7 @@ func main() {
 		// Keep the derived fallback so a live board never breaks on
 		// upgrade (S-01), but make the weakness loud. upgrade.sh
 		// generates a real secret on the router; this warning should
-		// not appear in production after v3.1.
+		// not appear in production.
 		log.Printf("WARNING: TASKBOARD_FILE_SECRET not set; using token-derived fallback secret (weak if legacy tokens are removed). Set a random >=32-byte TASKBOARD_FILE_SECRET in env.")
 	}
 	if !legacyTokensEnabled() {

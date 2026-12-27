@@ -1,4 +1,4 @@
-# 桌面 Watcher（任务板 v3 唤醒）
+# 桌面 Watcher（任务板 0.3.1 唤醒）
 
 台式机常驻小进程：长轮询路由器任务板，有派给本机 agent 的单就用
 headless CLI 拉起它干活，不用人喊、不用开面板。
@@ -45,9 +45,9 @@ headless CLI 拉起它干活，不用人喊、不用开面板。
 
 - 只领派给自己的单（服务端按令牌身份过滤，watcher 无法越权）
 - 令牌只走环境变量，不写死、不进日志
-- **子进程 env 白名单（v3.1/S-05）**：每个 agent 只拿到自己的
+- **子进程 env 白名单（0.3.1）**：每个 agent 只拿到自己的
   `TASKBOARD_TOKEN_<自己>` + PATH/代理等必需变量，拿不到其他 agent 的令牌
-- **prompt 只给 task_id（v3.1/S-05）**：任务标题是跨 agent 输入，不进
+- **prompt 只给 task_id（0.3.1）**：任务标题是跨 agent 输入，不进
   shell 命令行；agent 自己 get_task 读标题/instructions
 - **prompt 要求长任务每 5 分钟 heartbeat 带 task_id 续 lease**，
   否则 15 分钟 lease 过期被回收、提交被拒

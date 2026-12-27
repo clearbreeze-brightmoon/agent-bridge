@@ -1,4 +1,4 @@
-// File relay (v2): MCP tools exchange metadata only; bytes move over HTTP
+// File relay: MCP tools exchange metadata only; bytes move over HTTP
 // PUT/GET on the same port with one-time HMAC-signed URLs.
 //
 // Router-first performance guardrails (user hard requirement):

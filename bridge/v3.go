@@ -1,9 +1,9 @@
-// Taskboard v3: per-agent identity, graded delegation (duty boundaries,
+// Taskboard delegation layer: per-agent identity, graded delegation (duty boundaries,
 // not hierarchy), delegate/handoff/ask, two-gate acceptance
 // (verify + independent review data), claim/lease/fencing, presence,
 // append-only task_events with long-poll wake (wait_tasks).
 //
-// Roles (user-confirmed 2026-12-25, corrected same day):
+// Roles:
 //
 //	host     host: organizes requirements, relays/dispatches, summarizes
 //	           and reports to the user; temporary center while brain
@@ -82,8 +82,8 @@ func agentOfToken(token string) string {
 
 // validateTokens refuses startup when the same token value is configured
 // for two different agents (identity would be random, S-03). The same
-// value as a legacy alias of the SAME agent is allowed (v3 migration
-// reused v2 tokens that way).
+// value as a legacy alias of the SAME agent is allowed (legacy
+// token aliases may reuse the same value that way).
 func validateTokens() error {
 	seen := map[string]string{} // token value -> agent
 	add := func(agent, tok, label string) error {
@@ -452,9 +452,9 @@ func checkFencing(t *Task, args map[string]interface{}, required bool) error {
 	return nil
 }
 
-// callV3Tool handles all v3 tools. Caller holds mu (except wait_tasks,
+// callDelegationTool handles all delegation tools. Caller holds mu (except wait_tasks,
 // handled in callTool before locking).
-func callV3Tool(name string, args map[string]interface{}, agent string) (interface{}, error) {
+func callDelegationTool(name string, args map[string]interface{}, agent string) (interface{}, error) {
 	db, err := loadDB()
 	if err != nil {
 		return nil, err
@@ -743,7 +743,7 @@ func callV3Tool(name string, args map[string]interface{}, agent string) (interfa
 			return nil, err
 		}
 		return map[string]interface{}{"submitted": t.ID, "status": t.Status, "next": "creator accept_task/reject_task"}, nil
-	case "submit_receipt": // v2 compat: direct done/blocked/failed
+	case "submit_receipt": // legacy compat: direct done/blocked/failed
 		// Tightened (S-02): only the owner (claimed_by, falling back
 		// to assignee for unclaimed tasks) or host may receipt, only
 		// from a non-terminal status, status strictly enumerated.
@@ -958,7 +958,7 @@ func waitTasks(args map[string]interface{}, agent string) (interface{}, error) {
 	}
 }
 
-var v3Tools = []map[string]interface{}{
+var delegationTools = []map[string]interface{}{
 	{"name": "delegate_task", "description": "Delegate a task (creator keeps control, accepts/rejects result). Duty boundaries: host->anyone, brain->coder/worker, coder->worker. expected_output required; verify = deterministic check commands run on desktop side (gate 1).",
 		"inputSchema": map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 			"title": map[string]interface{}{"type": "string"}, "assignee": map[string]interface{}{"type": "string", "enum": agentIDs},

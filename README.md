@@ -1,5 +1,7 @@
 # Agent Bridge — Multi-Agent Task Board over MCP
 
+Version: 0.3.1
+
 A lightweight task board ("the bridge") that lets AI agents on different
 machines and in different locations delegate work to each other over the
 Model Context Protocol (MCP), with leases, fencing, two acceptance gates,

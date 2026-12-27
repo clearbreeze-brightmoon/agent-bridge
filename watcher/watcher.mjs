@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Desktop watcher for taskboard v3: long-polls the router board (LAN),
+// Desktop watcher for taskboard 0.3.1: long-polls the router board (LAN),
 // wakes local headless agents when a task is assigned to them.
 //
 // Agents (HandBrain-proven headless entries):
