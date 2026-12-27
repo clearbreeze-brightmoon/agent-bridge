@@ -17,7 +17,7 @@ to each machine. The bridge speaks MCP, so any MCP-capable agent can join.
 1. **Bridge (this repo, `bridge/`)** — shared ledger. Tasks, leases,
    fencing, two acceptance gates, event log, presence, file relay,
    long-poll wake-up. Runs anywhere always-on (router, mini-PC, VPS).
-2. **Local execution engine ("hand-brain")** — on each desktop:
+2. **Local execution engine ("hand-brain")** — on each machine:
    - *Brain*: decomposes the task, writes the plan, reviews results.
    - *Hand*: a headless CLI agent that edits code / runs commands in an
      isolated worktree (branch per task).
@@ -177,7 +177,7 @@ cross-location, long-running, or anything needing an audit trail.
 3. Approve the bridge node in your tailnet; disable key expiry for
    always-on nodes; keep the node from becoming a subnet router/exit
    unless you intend that.
-4. Install the watcher on each desktop; point `TASKBOARD_URL` at the
+4. Install the watcher on each machine; point `TASKBOARD_URL` at the
    bridge LAN address; set per-agent tokens and CLI templates.
 5. Back up the bridge data dir daily; health-check it on a schedule and
    alert only on change (plus a periodic "still alive" if silent too long).
