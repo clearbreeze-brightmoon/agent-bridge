@@ -23,13 +23,14 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
-var agentIDs = []string{"host", "brain", "coder", "worker", "server"}
+// agentIDs / delegateMatrix / steerAgents come from env config (agents.go).
 
 // legacyTokensEnabled: TASKBOARD_LEGACY_TOKENS defaults to 1 for
 // compatibility (S-03). When rotating tokens, set it to 0 AND delete
@@ -80,15 +81,46 @@ func agentOfToken(token string) string {
 	return ""
 }
 
+// isPlaceholderToken reports whether a token is an unedited example
+// value from .env.example / docs. Shipping one means anyone who has
+// read the public repo knows the credential, so startup/doctor refuse.
+func isPlaceholderToken(tok string) bool {
+	t := strings.ToLower(strings.TrimSpace(tok))
+	if t == "" {
+		return false
+	}
+	for _, p := range []string{
+		"replace-with", "replace_with", "changeme", "change-me",
+		"placeholder", "your-token", "your_token", "example-token",
+		"example_token", "todo", "xxxx", "<", "insert-", "fill-in",
+	} {
+		if strings.Contains(t, p) {
+			return true
+		}
+	}
+	switch t {
+	case "token", "secret", "password", "test", "demo", "default":
+		return true
+	}
+	return false
+}
+
 // validateTokens refuses startup when the same token value is configured
-// for two different agents (identity would be random, S-03). The same
-// value as a legacy alias of the SAME agent is allowed (legacy
-// token aliases may reuse the same value that way).
+// for two different agents (identity would be random, S-03), or when a
+// token is still an example placeholder. The same value as a legacy
+// alias of the SAME agent is allowed (legacy token aliases may reuse
+// the same value that way).
 func validateTokens() error {
 	seen := map[string]string{} // token value -> agent
 	add := func(agent, tok, label string) error {
 		if tok == "" {
 			return nil
+		}
+		if isPlaceholderToken(tok) {
+			return fmt.Errorf("placeholder token: %s is still an example value; generate a random token (openssl rand -hex 32)", label)
+		}
+		if len(tok) < 16 {
+			return fmt.Errorf("token too short: %s is %d chars, minimum 16; generate a random token (openssl rand -hex 32)", label, len(tok))
 		}
 		if prev, ok := seen[tok]; ok && prev != agent {
 			return fmt.Errorf("duplicate token value: %s maps to %s but the same value is already configured for %s; each agent needs its own token", label, agent, prev)
@@ -121,6 +153,7 @@ var fieldMaxLen = map[string]int{
 	"unfinished": 8192, "feedback": 8192, "note": 4096,
 	"status_message": 4096, "priority": 64, "filename": 255,
 	"sha256": 128, "task_id": 128, "parent_id": 128, "file_id": 128,
+	"message": 2048, "next": 1024, "level": 16, "idempotency_key": 128,
 }
 
 func checkFieldLens(args map[string]interface{}) error {
@@ -183,28 +216,6 @@ func releaseWait(agent string) {
 	if waitGlobal > 0 {
 		waitGlobal--
 	}
-}
-
-func knownAgent(id string) bool {
-	for _, a := range agentIDs {
-		if a == id {
-			return true
-		}
-	}
-	return false
-}
-
-// canDelegate encodes duty boundaries, not hierarchy.
-func canDelegate(from, to string) bool {
-	switch from {
-	case "host":
-		return knownAgent(to)
-	case "brain":
-		return to == "coder" || to == "worker"
-	case "coder":
-		return to == "worker"
-	}
-	return false
 }
 
 type Attempt struct {
@@ -306,8 +317,15 @@ func terminal(status string) bool {
 // reapExpiredLocked returns lease-expired claimed/working tasks to pending,
 // or to dead when attempts are exhausted. Caller holds mu.
 func reapExpiredLocked(db *DB) bool {
+	return reapExpiredAt(db, time.Now().Unix())
+}
+
+// reapExpiredAt is the clock-injectable core. Lease expiry is a
+// wall-clock contract: a forward jump reaps leases early (fencing
+// tokens protect the old owner from submitting), a backward jump
+// extends them. Neither corrupts the ledger.
+func reapExpiredAt(db *DB, nowU int64) bool {
 	changed := false
-	nowU := time.Now().Unix()
 	for _, t := range db.Tasks {
 		if (t.Status != "claimed" && t.Status != "working") || t.LeaseExpiresUnix == 0 {
 			continue
@@ -479,13 +497,20 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 			if c := strArg(args, "created_by"); c != "" && t.CreatedBy != c {
 				continue
 			}
-			out = append(out, map[string]interface{}{
+			row := map[string]interface{}{
 				"id": t.ID, "title": t.Title, "assignee": t.Assignee,
 				"created_by": t.CreatedBy, "kind": t.Kind, "status": t.Status,
 				"parent_id": t.ParentID, "depth": t.Depth, "hop_count": t.HopCount,
 				"reject_count": t.RejectCount, "escalated": t.Escalated,
 				"attempts": len(t.Attempts), "created_at": t.CreatedAt,
-			})
+			}
+			if pv := eph.progressView(t.ID); pv != nil {
+				row["progress"] = pv
+			}
+			if n := eph.steerPending(t.ID); n > 0 {
+				row["steer_pending"] = n
+			}
+			out = append(out, row)
 		}
 		return map[string]interface{}{"tasks": out, "seq": db.Seq}, nil
 	case "list_agents":
@@ -508,7 +533,7 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 			}
 			out = append(out, map[string]interface{}{
 				"agent": id, "presence": state, "last_seen": last, "status": status,
-				"can_delegate_to": delegateTargets(id),
+				"can_delegate_to": delegateTargets(id), "can_steer": canSteerAny(id),
 			})
 		}
 		return map[string]interface{}{"agents": out}, nil
@@ -534,7 +559,7 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 		}
 		return map[string]interface{}{
 			"ok": true, "agent": agent, "lease_renewed": renewed,
-			"pending_for_you": pending, "seq": db.Seq,
+			"pending_for_you": pending, "seq": db.Seq, "steer_pending": steerPendingFor(db, agent),
 		}, nil
 	}
 
@@ -544,8 +569,16 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 	}
 	save := func() error { return saveDB(db) }
 	switch name {
+	case "report_progress":
+		return handleReportProgress(t, args, agent)
+	case "steer_task":
+		return handleSteerTask(t, args, agent)
+	case "check_steer":
+		return handleCheckSteer(t, args, agent)
+	case "ack_steer":
+		return handleAckSteer(t, args, agent)
 	case "get_task":
-		return t, nil
+		return taskView(t), nil
 	case "claim_task":
 		// Only pending is claimable (S-08): blocked/input_required/
 		// auth_required/in_review/handoff/terminal must go through
@@ -759,6 +792,11 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 			return nil, fmt.Errorf("invalid status %q (must be done|blocked|failed)", st)
 		}
 		t.Status = st
+		if terminal(st) {
+			if err := eph.forgetTask(t.ID); err != nil {
+				log.Printf("forget steer %s: %v", t.ID, err)
+			}
+		}
 		t.Receipt = map[string]interface{}{
 			"agent": agent, "result": strArg(args, "result"),
 			"evidence": strArg(args, "evidence"), "unfinished": strArg(args, "unfinished"),
@@ -790,6 +828,9 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 			return nil, fmt.Errorf("review gate blocked: verdict=block, fix and resubmit")
 		}
 		t.Status = "done"
+		if err := eph.forgetTask(t.ID); err != nil {
+			log.Printf("forget steer %s: %v", t.ID, err)
+		}
 		t.StatusMessage = strArg(args, "note")
 		addEvent(db, t.ID, "accepted", agent, ownerOf(t), t.Status, t.StatusMessage)
 		if err := save(); err != nil {
@@ -835,6 +876,9 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 			return nil, fmt.Errorf("task already %s", t.Status)
 		}
 		t.Status = "canceled"
+		if err := eph.forgetTask(t.ID); err != nil {
+			log.Printf("forget steer %s: %v", t.ID, err)
+		}
 		t.LeaseExpiresUnix = 0
 		addEvent(db, t.ID, "canceled", agent, ownerOf(t), t.Status, strArg(args, "note"))
 		if err := save(); err != nil {
@@ -888,7 +932,8 @@ func claimReply(t *Task) map[string]interface{} {
 		"parent_id": t.ParentID, "depth": t.Depth, "kind": t.Kind,
 		"fencing_token":      fencingToken(t.ID, t.Epoch),
 		"lease_expires_unix": t.LeaseExpiresUnix,
-		"lease_seconds":      leaseSeconds,
+		"lease_seconds":      leaseSeconds, "steer_pending": eph.steerPending(t.ID),
+		"milestone_hint": "report_progress at milestones; check_steer whenever steer_pending>0",
 	}
 }
 
