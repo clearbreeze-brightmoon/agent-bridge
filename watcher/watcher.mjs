@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Desktop watcher for taskboard 0.3.1: long-polls the router board (LAN),
+// Desktop watcher for taskboard 0.4.3: long-polls the router board (LAN),
 // wakes local headless agents when a task is assigned to them.
 //
 // Agents (HandBrain-proven headless entries):
@@ -20,6 +20,8 @@
 //   WATCH_TIMEOUT_MIN        kill agent after N minutes (default 30)
 //   WATCH_LOG                log file (default ./watcher.log next to script)
 //   WATCH_STATE              cursor state file (default ./watcher-state.json)
+//   WATCH_RPC_TIMEOUT_MS     board RPC timeout (default 70000, covers 55s long-poll)
+//   WATCH_LOG_MAX_BYTES      rotate log past this size (default 1048576, keeps .1)
 //
 // Safety: only wakes agents for tasks assigned to them; single-flight
 // per agent; seq cursor dedup; cooldown; child timeout kill; logs local.
@@ -42,10 +44,22 @@ const DEFAULT_CMD = {
   coder: ["your-coder-cli", "exec", "{prompt}"],
 };
 
+const LOG_MAX = parseInt(process.env.WATCH_LOG_MAX_BYTES || "1048576", 10);
+// Never persist secrets: strip bearer tokens / token-looking values.
+function redact(msg) {
+  return String(msg)
+    .replace(/Bearer\s+\S+/gi, "Bearer <redacted>")
+    .replace(/(TASKBOARD_TOKEN_\w+|token|secret|password)(\s*[:=]\s*)\S+/gi, "$1$2<redacted>");
+}
 function log(msg) {
-  const line = `[${new Date().toISOString()}] ${msg}`;
+  const line = `[${new Date().toISOString()}] ${redact(msg)}`;
   console.log(line);
-  try { fs.appendFileSync(LOG_FILE, line + "\n"); } catch (_) {}
+  try {
+    try {
+      if (fs.statSync(LOG_FILE).size > LOG_MAX) fs.renameSync(LOG_FILE, LOG_FILE + ".1");
+    } catch (_) {}
+    fs.appendFileSync(LOG_FILE, line + "\n");
+  } catch (_) {}
 }
 
 function tokenFor(agent) {
@@ -63,15 +77,32 @@ function cmdFor(agent) {
 let state = { cursors: {}, handled: {} };
 try { state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch (_) {}
 function saveState() {
-  try { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); } catch (e) { log("state save failed: " + e.message); }
+  // Atomic: tmp + fsync + rename, so a crash never leaves torn JSON.
+  const tmp = STATE_FILE + ".tmp";
+  try {
+    const fd = fs.openSync(tmp, "w");
+    try { fs.writeSync(fd, JSON.stringify(state, null, 2)); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) { log("state save failed: " + e.message); }
 }
 
+const RPC_TIMEOUT_MS = parseInt(process.env.WATCH_RPC_TIMEOUT_MS || "70000", 10);
 async function rpc(agent, name, args) {
-  const res = await fetch(BOARD + "/mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + tokenFor(agent) },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args || {} } }),
-  });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(BOARD + "/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + tokenFor(agent) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args || {} } }),
+      signal: ctrl.signal,
+    });
+  } catch (e) {
+    if (e.name === "AbortError") throw new Error(`board RPC ${name} timed out after ${RPC_TIMEOUT_MS}ms`);
+    throw e;
+  } finally { clearTimeout(timer); }
   if (!res.ok) throw new Error("board HTTP " + res.status);
   const out = await res.json();
   const text = out.result.content[0].text;
@@ -122,6 +153,7 @@ function wake(agent, task) {
     `任务板有派给你的任务 ${task.id}。` +
     `请用 taskboard MCP：claim_task 领单（记下 fencing_token），get_task 读 instructions 后干活，` +
     `长任务每 5 分钟 heartbeat 一次并带 task_id 续 lease（或 renew_lease 带 fencing_token），否则 15 分钟 lease 过期会被回收、提交被拒；` +
+    `每个里程碑 report_progress 上报进度（note 一行），回复里 steer_pending>0 就立刻 check_steer 读纠偏、按纠偏调整后 ack_steer；` +
     `长产物用 upload_file 上传挂 task_id，最后 submit_result 提交（带 fencing_token、result、evidence；` +
     `如任务带 verify 命令，先在本地跑通并附 verify_result{passed:true}）。` +
     `红线：不改路由器/网络配置除非任务明确要求；密钥不进回执。`;
@@ -144,7 +176,8 @@ function wake(agent, task) {
   child.on("close", async code => {
     clearTimeout(killTimer);
     delete running[agent];
-    log(`${agent} exited code=${code} task=${task.id}; output tail: ${out.slice(-500).replace(/\n/g, " | ")}`);
+    // Agent output may contain secrets/task content: log size only.
+    log(`${agent} exited code=${code} task=${task.id}; output ${out.length} bytes (not logged)`);
     try {
       const t = await rpc(agent, "get_task", { task_id: task.id });
       log(`verify ${task.id}: status=${t.status}`);
