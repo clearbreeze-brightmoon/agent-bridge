@@ -538,19 +538,30 @@ func handleUpload(w http.ResponseWriter, r *http.Request, fileID string) {
 	}
 	mu.Lock()
 	db, err := loadDB()
+	found := false
 	if err == nil {
 		for _, f := range db.Files {
-			if f.ID == fileID {
+			if f.ID == fileID && f.Status == "pending" {
 				f.Status = "ready"
 				f.SHA256 = sum
 				f.Size = total
+				found = true
 			}
 		}
-		err = saveDB(db)
+		if found {
+			err = saveDB(db)
+		}
 	}
 	mu.Unlock()
 	if err != nil {
 		writeJSON(w, 500, map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if !found {
+		// Deleted/expired while streaming (audit 0.4.2): do not
+		// resurrect metadata or leave an unaccounted orphan file.
+		os.Remove(filepath.Join(filesDir, fileID))
+		writeJSON(w, 410, map[string]interface{}{"error": "file was deleted or expired during upload"})
 		return
 	}
 	log.Printf("file uploaded %s (%s, %d bytes) by %s", fileID, meta.Filename, total, meta.Uploader)
