@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Desktop watcher for taskboard 0.4.3: long-polls the router board (LAN),
+// Watcher for taskboard 0.4.3: long-polls the router board (LAN),
 // wakes local headless agents when a task is assigned to them.
 //
 // Agents (HandBrain-proven headless entries):
@@ -16,7 +16,7 @@
 //   WORKER_CMD            JSON array template, {prompt} placeholder
 //                            default ["your-worker-cli","-p","{prompt}","--output-format","json"]
 //   CODER_CMD                default ["coder","exec","{prompt}"]
-//   WATCH_CWD                working dir for spawned agents (default home)
+//   WATCH_CWD                working dir for spawned agents (default: user home dir)
 //   WATCH_TIMEOUT_MIN        kill agent after N minutes (default 30)
 //   WATCH_LOG                log file (default ./watcher.log next to script)
 //   WATCH_STATE              cursor state file (default ./watcher-state.json)
