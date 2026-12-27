@@ -1,6 +1,6 @@
 # 桌面 Watcher（任务板 0.4.3 唤醒）
 
-台式机常驻小进程：长轮询路由器任务板，有派给本机 agent 的单就用
+常驻小进程：长轮询路由器任务板，有派给本机 agent 的单就用
 headless CLI 拉起它干活，不用人喊、不用开面板。
 
 ## 原理
@@ -13,12 +13,12 @@ headless CLI 拉起它干活，不用人喊、不用开面板。
 - 单飞（每 agent 同时一个）、15 秒冷却、默认 30 分钟超时强杀、日志落盘
 - 顺带报 presence 心跳，看板能看到在线状态
 
-## 安装（台式机，一次性）
+## 安装（每台电脑，一次性）
 
 前提：Node.js（Worker 自带 node 也可）、your-worker-cli/coder 已登录、
 两个 agent 的 taskboard MCP 已挂载（各自令牌）。
 
-1. 把本目录拷到台式机（如 `D:\taskboard-watcher\`）
+1. 把本目录拷到目标电脑（如 `D:\taskboard-watcher\`）
 2. 设环境变量（令牌由用户本人转交，不进聊天/文件）：
    ```powershell
    setx TASKBOARD_TOKEN_WORKER "<worker 令牌>"
