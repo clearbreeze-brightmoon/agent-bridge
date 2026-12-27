@@ -816,7 +816,7 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 		if t.Status != "in_review" {
 			return nil, fmt.Errorf("task not in_review (status %s)", t.Status)
 		}
-		// Gate 1: verify (deterministic checks, run on desktop side).
+		// Gate 1: verify (deterministic checks, run on the executing machine side).
 		if len(t.Verify) > 0 {
 			passed, _ := t.VerifyResult["passed"].(bool)
 			if !passed {
@@ -1004,7 +1004,7 @@ func waitTasks(args map[string]interface{}, agent string) (interface{}, error) {
 }
 
 var delegationTools = []map[string]interface{}{
-	{"name": "delegate_task", "description": "Delegate a task (creator keeps control, accepts/rejects result). Duty boundaries: host->anyone, brain->coder/worker, coder->worker. expected_output required; verify = deterministic check commands run on desktop side (gate 1).",
+	{"name": "delegate_task", "description": "Delegate a task (creator keeps control, accepts/rejects result). Duty boundaries: host->anyone, brain->coder/worker, coder->worker. expected_output required; verify = deterministic check commands run on the executing machine side (gate 1).",
 		"inputSchema": map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 			"title": map[string]interface{}{"type": "string"}, "assignee": map[string]interface{}{"type": "string", "enum": agentIDs},
 			"instructions": map[string]interface{}{"type": "string"}, "constraints": map[string]interface{}{"type": "string"},
