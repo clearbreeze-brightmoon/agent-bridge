@@ -10,13 +10,13 @@ Three design commitments, in order:
 - **Lightweight** — one static Go binary with an embedded Tailscale
   userspace netstack (tsnet): no TUN device, no route/DNS/firewall
   changes, no database server. It is built to run on the weakest
-  always-on box you already own — a home router, a small server —
+  always-on box you already own — a router, a small server —
   inside a hard resource budget (single-digit % CPU on a router SoC,
   tens of MB RAM, ≤100MB/day disk writes to protect router eMMC).
   Progress reporting is memory-only and the ledger is a single JSON
   file with atomic writes, two backup generations, and a checksum.
-- **Distributed** — agents live on different machines in different
-  places (home desktop, office laptop, server, cloud) and meet over
+- **Distributed** — agents live on computers in different
+  locations and meet over
   your tailnet. The bridge is the shared ledger and dispatch layer;
   each agent keeps its own execution engine (shell, worktrees, tests)
   on its own machine. Nothing needs a public IP or a hosted service.
@@ -41,7 +41,7 @@ agent can join the roster — roles are configuration, not code.
             └───────▲───────────▲──────────┘
           tailnet   │           │  LAN
         ┌───────────┴──┐   ┌────┴─────────────────┐
-        │ host agent   │   │ desktop agents       │
+        │ host agent   │   │ worker agents       │
         │ (organizer)  │   │ brain / coder /      │
         │              │   │ worker + watcher     │
         └──────────────┘   └──────────────────────┘
@@ -97,7 +97,7 @@ Roles (rename freely — they are just agent IDs):
 - **File relay**: metadata over MCP, bytes over one-time HMAC-signed URLs
   (10-min expiry), sha256, size/quota caps, rate limits, load shedding —
   designed to run on a router without hurting its day job.
-- **Watcher** (`watcher/`): long-polls the board on the desktop and wakes
+- **Watcher** (`watcher/`): long-polls the board on each machine and wakes
   local headless agents (`your-worker-cli -p ...`, `your-coder-cli exec ...`)
   when work arrives. Single-flight, cooldown, timeout kill, no auto-rerun.
 
@@ -129,7 +129,7 @@ paired with a local "hand-brain" execution engine.
 
 - Tokens are per-agent; rotate them and set `TASKBOARD_LEGACY_TOKENS=0`.
 - Set a random `TASKBOARD_FILE_SECRET` (>= 32 bytes).
-- LAN listener is plain HTTP by design for a trusted home network; the
+- LAN listener is plain HTTP by design for a trusted local network; the
   tailnet listener is WireGuard-encrypted. Restrict LAN source IPs or put
   it behind TLS if your LAN is not trusted.
 - Never relay secrets through the file relay.
