@@ -1,7 +1,7 @@
 // Task board MCP server with embedded tsnet (Tailscale userspace netstack).
 //
 // Dual listen, same handler:
-//   - LAN 0.0.0.0:<port>        desktop agents claim tasks / submit receipts
+//   - LAN 0.0.0.0:<port>        agents claim tasks / submit receipts
 //   - tsnet tcp :<port>         controller (Host) creates tasks / reads receipts
 //
 // TASKBOARD_NO_TSNET=1 disables tsnet (local testing only).
