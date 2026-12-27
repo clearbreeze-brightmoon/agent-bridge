@@ -29,7 +29,7 @@ import (
 	"tailscale.com/tsnet"
 )
 
-const version = "0.3.1"
+const version = "0.4.3"
 
 // maxMCPBody caps /mcp request bodies (S-06): metadata only, file bytes
 // move over /files/, so 1MiB is generous and stops DB-bloat DoS.
@@ -94,57 +94,11 @@ type DB struct {
 	Files  []*FileMeta `json:"files,omitempty"`
 	Events []*Event    `json:"events,omitempty"`
 	Seq    int64       `json:"seq,omitempty"`
-}
-
-func loadDB() (*DB, error) {
-	b, err := os.ReadFile(dbPath)
-	if os.IsNotExist(err) {
-		return &DB{Tasks: []*Task{}}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var db DB
-	if err := json.Unmarshal(b, &db); err != nil {
-		return nil, err
-	}
-	if db.Tasks == nil {
-		db.Tasks = []*Task{}
-	}
-	return &db, nil
-}
-
-func saveDB(db *DB) error {
-	b, err := json.MarshalIndent(db, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := dbPath + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	// fsync file + directory so a power cut cannot lose the rename (S-11).
-	// DB is small and writes are per-tool-call, cost is negligible.
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dbPath); err != nil {
-		return err
-	}
-	if d, err := os.Open(filepath.Dir(dbPath)); err == nil {
-		d.Sync()
-		d.Close()
-	}
-	return nil
+	// Gen increments on every save; Checksum is the embedded
+	// SHA-256 over the canonical marshal with Checksum empty
+	// (store.go). Old binaries ignore both fields.
+	Gen      int64  `json:"_gen,omitempty"`
+	Checksum string `json:"_checksum,omitempty"`
 }
 
 func now() string { return time.Now().Format("2006-01-02T15:04:05-0700") }
@@ -232,16 +186,17 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 
 func handler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/health" && r.Method == http.MethodGet {
-		// DB readability is part of health (S-11): a corrupt tasks.json
+		// DB readability is part of health (S-11): a corrupt ledger
 		// must fail the upgrade health check, not report ok.
-		mu.Lock()
-		_, err := loadDB()
-		mu.Unlock()
+		// Read-only probe (0.4.2): no mu, no restore writes — health
+		// must never mutate state or queue behind a tool call's fsync.
+		state, gen, tasks, err := checkLedger()
 		if err != nil {
 			writeJSON(w, 503, map[string]interface{}{"ok": false, "service": "taskboard-mcp", "version": version, "db": "error: " + err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]interface{}{"ok": true, "service": "taskboard-mcp", "version": version, "db": "ok"})
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "service": "taskboard-mcp", "version": version,
+			"db": "ok", "ledger": state, "gen": gen, "tasks": tasks})
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/files/") {
@@ -297,7 +252,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	case "ping":
 		result = map[string]interface{}{}
 	case "tools/list":
-		result = map[string]interface{}{"tools": append(append(append([]map[string]interface{}{}, tools...), delegationTools...), fileTools...)}
+		result = map[string]interface{}{"tools": append(append(append(append([]map[string]interface{}{}, tools...), delegationTools...), steerTools...), fileTools...)}
 	case "tools/call":
 		var params struct {
 			Name      string                 `json:"name"`
@@ -341,6 +296,22 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	log.SetFlags(log.LstdFlags)
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		os.Exit(runDoctor(os.Args[2:]))
+	}
+	if errs, warns := validateEnvConfig(os.LookupEnv, os.Environ()); len(errs) > 0 {
+		for _, e := range errs {
+			log.Printf("config error: %s", e)
+		}
+		log.Fatal("config validation failed; run `taskboard doctor` for details")
+	} else {
+		for _, w := range warns {
+			log.Printf("config warning: %s", w)
+		}
+	}
+	if agentConfigErr != nil {
+		log.Fatalf("agent config error: %v", agentConfigErr)
+	}
 	if err := validateTokens(); err != nil {
 		log.Fatalf("token config error: %v", err)
 	}
@@ -370,9 +341,32 @@ func main() {
 	if err := os.MkdirAll(filesDir, 0700); err != nil {
 		log.Fatalf("files dir: %v", err)
 	}
+	// Single-instance lock (0.4.2): two boards on one ledger would
+	// interleave saves and silently lose tasks. Fail fast instead.
+	if err := acquireInstanceLock(); err != nil {
+		log.Fatalf("instance lock: %v", err)
+	}
+	if err := eph.loadSteerLog(); err != nil {
+		// Refuse to start: empty/partial boxes + later log
+		// compaction would erase unacked corrections on disk.
+		log.Fatalf("steer log replay failed: %v", err)
+	}
 	startFileCleanup()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handler)
+	// Slow-loris guard without breaking long-poll (wait_tasks up
+	// to 120s) or file relay (200MB at tailnet rate): bound only
+	// header read + idle keep-alive + header size. Read/Write
+	// timeouts stay unset deliberately — handler-level caps
+	// (body size, wait concurrency, file rate limits) bound work.
+	newHTTPServer := func() *http.Server {
+		return &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    16 << 10,
+		}
+	}
 
 	if os.Getenv("TASKBOARD_NO_TSNET") != "1" {
 		tsDir := filepath.Join(dataDir, "tsnet-state")
@@ -391,7 +385,7 @@ func main() {
 				return
 			}
 			log.Printf("tsnet listener up on :%s (hostname %s)", port, srv.Hostname)
-			if err := http.Serve(ln, mux); err != nil {
+			if err := newHTTPServer().Serve(ln); err != nil {
 				log.Printf("tsnet serve ended: %v", err)
 			}
 		}()
@@ -400,5 +394,7 @@ func main() {
 	}
 
 	log.Printf("taskboard MCP LAN listener on 0.0.0.0:%s, db %s", port, dbPath)
-	log.Fatal(http.ListenAndServe("0.0.0.0:"+port, mux))
+	srv := newHTTPServer()
+	srv.Addr = "0.0.0.0:" + port
+	log.Fatal(srv.ListenAndServe())
 }
