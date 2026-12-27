@@ -1,6 +1,6 @@
 # Playbook: Bridge + Local Hand-Brain Engine
 
-Applies to bridge version 0.3.1.
+Applies to bridge version 0.4.3.
 
 How to run a multi-agent system where a strong model plans, weaker/faster
 models execute, and the strong model accepts — across machines and
@@ -54,6 +54,92 @@ delegate_task → pending → claim_task (lease+fencing) → working
 Side channels: `handoff_task`/`ack_handoff` (peer transfer),
 `ask_agent` (question without transferring ownership),
 `request_input`/`provide_input` (pause for info or human approval).
+
+## Progress and steering (long tasks)
+
+A delegated task is a black box until submission; on long work that is
+where the money burns. Two cheap mechanisms fix it:
+
+1. **Executor reports milestones** — `report_progress(task_id, note,
+   next, percent)` after each sub-step. Notes are one line ("module A
+   done, wiring B"), memory-only on the bridge, merged if sent faster
+   than once per 30s. `list_tasks`/`get_task` show the latest note and
+   its age; stale (>3 min) means the executor may be stuck.
+2. **Strong model course-corrects** — `steer_task(task_id, message,
+   level)` drops a correction in the task's steer box. Only the task
+   creator or a steer role (default `host`/`brain`) may steer.
+   `report_progress` and `heartbeat` replies carry `steer_pending`, so
+   the executor knows to `check_steer` at its next milestone, adjust,
+   and `ack_steer`. Delivery is cooperative (next milestone), not an
+   interrupt: headless executors have no live session to inject into,
+   and killing/restarting loses context.
+
+   Steer semantics are fixed: **at-least-once** — `check_steer`
+   returns every unacked message (flagged `redelivered` on repeats;
+   dedupe by id), a message leaves the box only via `ack_steer` or
+   24h expiry, and add/ack are appended to `steer.log` (fsynced,
+   compacted at 256KiB) so unacked corrections survive bridge
+   restarts and power cuts. `TASKBOARD_STEER_LOG=off` restores
+   memory-only behavior.
+
+   **Steer idempotency contract** (0.4.2):
+
+   - Message ids are stable: an id never changes across redelivery
+     or bridge restart. Executors dedupe by id, always — the
+     `redelivered` flag is a hint, not a guarantee (it resets on
+     restart).
+   - Senders pass `idempotency_key` (one stable key per distinct
+     correction, e.g. `corr-<task>-<n>`). Same task+sender+key maps
+     to the same message id: a retry while it sits in the box
+     returns `deduped: true` and queues nothing; a retry after the
+     executor acked, within 24h, returns `deduped: true`,
+     `state: "acked"`, and does not re-queue. The dedupe window
+     (ack tombstones) survives restart and log compaction. After
+     24h the key may be reused. Without a key, every `steer_task`
+     call is a new message — a blind retry duplicates the correction.
+   - Ack timing: `ack_steer` only **after** the correction is
+     applied or consciously rejected (`applied: false` + reason in
+     the next progress note). Ack is deletion; acking on receipt
+     silently downgrades delivery to at-most-once. Repeat acks are
+     harmless no-ops returning `acked: 0`.
+   - Expiry is wall-clock: unacked corrections die 24h after
+     creation. A forward clock jump expires early; a backward jump
+     never drops a correction early.
+   - Capacity (0.4.3): at most 256 tasks may hold unacked
+     corrections. `steer_task` for a new task beyond that is
+     rejected loudly (nothing queued, nothing logged) — unacked
+     boxes are never silently evicted. Ack or expiry frees slots.
+   - Log replay (0.4.3): a corrupt `steer.log` (anything beyond a
+     torn final line from a power cut) refuses startup instead of
+     starting with partial boxes; `doctor` catches it at the
+     upgrade gate. Inspect/quarantine the log by hand.
+
+   **Ledger durability** (0.4.2): saves are atomic
+   (tmp+fsync+rename+directory fsync), two backup generations
+   rotate by rename (`tasks.json.bak`, `.bak2`, zero extra writes),
+   and an embedded SHA-256 checksum + generation counter catch
+   torn writes that still parse as JSON. Corruption falls back
+   newest-first and restores; all-generations-corrupt refuses to
+   start empty. Hand-editing `tasks.json` invalidates the checksum
+   (edit via tools, or delete `_checksum`). A single-instance
+   flock on `tasks.json.lock` refuses a second board process on
+   one ledger (`TASKBOARD_INSTANCE_LOCK=off` overrides); `doctor`
+   and `/health` probe read-only and never write.
+
+Economics: the overseer reads one-line summaries, not diffs, so
+planning + steering + acceptance costs roughly 1–3% of the executor's
+token volume. Steering cannot undo finished work — the acceptance
+gates remain the primary quality mechanism; steering just stops a
+long task from spending an hour in the wrong direction.
+
+Roster changes are env-only: `TASKBOARD_AGENTS=laptop,reviewer`,
+`TASKBOARD_DELEGATE_REVIEWER=laptop`, `TASKBOARD_STEER_AGENTS=host,brain,reviewer`,
+plus one `TASKBOARD_TOKEN_<ID>` per agent (minimum 16 chars;
+placeholder/duplicate/short tokens refuse startup). Restart the
+bridge; no rebuild. Unset `TASKBOARD_DELEGATE_<ID>` keeps the seed
+row; set-but-empty (`TASKBOARD_DELEGATE_BRAIN=`) revokes that
+agent's delegation entirely, seed rows included. Same for
+`TASKBOARD_STEER_AGENTS=` (no steer roles).
 
 Rules that keep it honest:
 
