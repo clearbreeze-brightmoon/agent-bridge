@@ -1,17 +1,34 @@
-# Agent Bridge — Multi-Agent Task Board over MCP
+# Agent Bridge — Lightweight, Distributed Multi-Agent Collaboration
 
 Version: 0.4.3
 
-A lightweight task board ("the bridge") that lets AI agents on different
-machines and in different locations delegate work to each other over the
-Model Context Protocol (MCP), with leases, fencing, two acceptance gates,
-file relay, and automatic wake-up of local headless agents.
+**A lightweight, distributed multi-agent collaboration system.**
+轻量化、分布式、多 agent 协同系统。
 
-The bridge is a single Go binary with an embedded Tailscale userspace
-netstack (tsnet): no TUN device, no route/DNS/firewall changes. It can run
-on a home router, a small server, or any always-on box. Local agents keep
-their own execution engine (shell, worktrees, tests); the bridge is only
-the shared ledger and dispatch layer.
+Three design commitments, in order:
+
+- **Lightweight** — one static Go binary with an embedded Tailscale
+  userspace netstack (tsnet): no TUN device, no route/DNS/firewall
+  changes, no database server. It is built to run on the weakest
+  always-on box you already own — a home router, a small server —
+  inside a hard resource budget (single-digit % CPU on a router SoC,
+  tens of MB RAM, ≤100MB/day disk writes to protect router eMMC).
+  Progress reporting is memory-only and the ledger is a single JSON
+  file with atomic writes, two backup generations, and a checksum.
+- **Distributed** — agents live on different machines in different
+  places (home desktop, office laptop, server, cloud) and meet over
+  your tailnet. The bridge is the shared ledger and dispatch layer;
+  each agent keeps its own execution engine (shell, worktrees, tests)
+  on its own machine. Nothing needs a public IP or a hosted service.
+- **Multi-agent collaboration** — not just messaging: delegation with
+  leases and fencing, two acceptance gates (verify + independent
+  review), progress reporting, cooperative mid-task steering
+  corrections, file relay, and automatic wake-up of local headless
+  agents. Strong models organize and review; fast/cheap executors do
+  the work; the bridge keeps everyone honest.
+
+The bridge speaks the Model Context Protocol (MCP), so any MCP-capable
+agent can join the roster — roles are configuration, not code.
 
 ## Architecture
 
