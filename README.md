@@ -1,6 +1,6 @@
 # Agent Bridge — Lightweight, Distributed Multi-Agent Collaboration
 
-Version: 0.4.3
+Version: 0.4.5
 
 **A lightweight, distributed multi-agent collaboration system.**
 轻量化、分布式、多 agent 协同系统。
@@ -21,14 +21,25 @@ Three design commitments, in order:
   each agent keeps its own execution engine (shell, worktrees, tests)
   on its own machine. Nothing needs a public IP or a hosted service.
 - **Multi-agent collaboration** — not just messaging: delegation with
-  leases and fencing, two acceptance gates (verify + independent
-  review), progress reporting, cooperative mid-task steering
-  corrections, file relay, and automatic wake-up of local headless
-  agents. Strong models organize and review; fast/cheap executors do
-  the work; the bridge keeps everyone honest.
+  leases and fencing, two acceptance gates (verify data reported by
+  the executor + creator acceptance), progress reporting, cooperative
+  mid-task steering corrections, file relay, and automatic wake-up of
+  local headless agents. Strong models organize and accept; fast/cheap
+  executors do the work.
 
 The bridge speaks the Model Context Protocol (MCP), so any MCP-capable
-agent can join the roster — roles are configuration, not code.
+agent can join the roster — the roster, delegation matrix, and steer
+roles are configuration, not code (one exception: `host` is a
+built-in privileged role, see below).
+
+**Trust model — read this first.** The bridge is built for one
+operator's trusted network: your tailnet plus a trusted LAN. Every
+agent holding a token can read all tasks and download all relay
+files; there is no per-task ACL, no multi-tenancy, and the LAN
+listener is plain HTTP. The acceptance gates are workflow discipline
+(executor reports verify data, the creator accepts or rejects), not
+a security boundary against a malicious executor. Do not expose the
+bridge to the public internet or share it across trust boundaries.
 
 ## Architecture
 
@@ -47,7 +58,10 @@ agent can join the roster — roles are configuration, not code.
         └──────────────┘   └──────────────────────┘
 ```
 
-Roles (rename freely — they are just agent IDs):
+Seed roles (add/rename agents via env — with one caveat: `host` is
+a built-in privileged role in code: it may accept/reject/cancel/
+requeue/provide-input on any task and sees all wait events. Renaming
+or removing `host` does not transfer that privilege to another ID):
 
 | Role | Duty | May delegate to |
 |------|------|-----------------|
@@ -78,6 +92,9 @@ Roles (rename freely — they are just agent IDs):
   `steer_task` accepts an `idempotency_key`: retries dedupe in-box
   and for 24h after ack (tombstones survive restart/compaction);
   ack only after applying — see the contract in the playbook.
+  Compaction runs only when dead log events dominate (file over
+  256KiB and over 2x the live set), so a large legal backlog is
+  never rewritten per-append nor refused at startup.
 - **Ledger durability**: atomic tmp+fsync+rename saves with directory
   fsync, serialized, two previous generations kept as
   `tasks.json.bak` / `.bak2` by rename (zero extra writes), embedded
@@ -89,19 +106,34 @@ Roles (rename freely — they are just agent IDs):
   health; exits nonzero on error (upgrade scripts can gate on it).
 - **Atomic claim + 15-min lease + fencing token**: a reclaimed task cannot
   be submitted by its previous owner.
-- **Two acceptance gates**: submit → `in_review`; accept requires the
-  verify checklist to pass and review verdict not `block`. Three rejects
+- **Two acceptance gates**: submit → `in_review` (result and evidence
+  must be non-empty); accept requires the reported verify data to pass
+  and review verdict not `block`, and only the creator (or `host`) may
+  accept — the executor cannot accept its own work. The legacy
+  `submit_receipt` tool enforces the same gates (owner + fencing,
+  claimed/working only, `done` routes to `in_review`). Three rejects
   → `blocked` + escalated. Exit code 0 alone never counts as done.
+- **Event-driven long-poll**: `wait_tasks` wakes on a broadcast
+  channel the moment any save lands (5s safety tick for lease
+  reaping); the ledger read path caches unchanged generations, so
+  idle waiters cost ~nothing on a router core.
 - **Per-agent bearer tokens** + delegation permission matrix; identity is
   derived from the token, never self-reported.
 - **File relay**: metadata over MCP, bytes over one-time HMAC-signed URLs
-  (10-min expiry), sha256, size/quota caps, rate limits, load shedding —
-  designed to run on a router without hurting its day job.
+  (10-min expiry), sha256, size/quota caps, per-transfer rate limits
+  (LAN 100MB/s, tailnet 50MB/s by default, env-adjustable), 8+8
+  concurrent transfers (env-adjustable), idle-timeout slot reclaim,
+  and load shedding — designed to run on a router without hurting its
+  day job. A 429 never burns the one-time URL.
 - **Watcher** (`watcher/`): long-polls the board on each machine and wakes
   local headless agents (`your-worker-cli -p ...`, `your-coder-cli exec ...`)
   when work arrives. Single-flight, cooldown, timeout kill, no auto-rerun.
 
 ## Quick start
+
+Linux only: the bridge uses `flock`, `/proc/loadavg`, and tsnet;
+build and run it on Linux (any architecture Go targets). The watcher
+runs on the agents' machines, including Windows.
 
 ```sh
 cd bridge
@@ -128,10 +160,14 @@ paired with a local "hand-brain" execution engine.
 ## Security notes
 
 - Tokens are per-agent; rotate them and set `TASKBOARD_LEGACY_TOKENS=0`.
-- Set a random `TASKBOARD_FILE_SECRET` (>= 32 bytes).
+- Signed file URLs and fencing tokens use `TASKBOARD_FILE_SECRET` if
+  set; otherwise a random secret is generated once and persisted
+  `0600` at `<data_dir>/file-secret`. Back it up with the data dir;
+  losing it invalidates in-flight URLs and fencing tokens (executors
+  simply re-claim).
 - LAN listener is plain HTTP by design for a trusted local network; the
-  tailnet listener is WireGuard-encrypted. Restrict LAN source IPs or put
-  it behind TLS if your LAN is not trusted.
+  tailnet listener is WireGuard-encrypted. This is a trusted-network
+  tool: no per-task ACL, no multi-tenancy, never expose it publicly.
 - Never relay secrets through the file relay.
 
 ## License
