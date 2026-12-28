@@ -29,7 +29,7 @@ import (
 	"tailscale.com/tsnet"
 )
 
-const version = "0.4.3"
+const version = "0.4.5"
 
 // maxMCPBody caps /mcp request bodies (S-06): metadata only, file bytes
 // move over /files/, so 1MiB is generous and stops DB-bloat DoS.
@@ -151,13 +151,14 @@ var tools = []map[string]interface{}{
 		"inputSchema": map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 			"task_id": map[string]interface{}{"type": "string"}},
 			"required": []string{"task_id"}}},
-	{"name": "submit_receipt", "description": "legacy compat: owner (or host) submits receipt directly as done/blocked/failed from a non-terminal status (skips in_review). Prefer submit_result + accept_task two-gate flow. evidence must be verifiable proof.",
+	{"name": "submit_receipt", "description": "legacy compat: owner submits receipt from claimed/working with fencing_token. status=done routes to in_review for creator acceptance (never directly done); blocked/failed are direct. result+evidence must be non-empty, evidence verifiable. Prefer submit_result.",
 		"inputSchema": map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 			"task_id": map[string]interface{}{"type": "string"},
 			"status":  map[string]interface{}{"type": "string", "enum": []string{"done", "blocked", "failed"}},
 			"result":  map[string]interface{}{"type": "string"}, "evidence": map[string]interface{}{"type": "string"},
-			"unfinished": map[string]interface{}{"type": "string"}},
-			"required": []string{"task_id", "status", "result", "evidence"}}},
+			"unfinished":    map[string]interface{}{"type": "string"},
+			"fencing_token": map[string]interface{}{"type": "string"}},
+			"required": []string{"task_id", "status", "result", "evidence", "fencing_token"}}},
 	{"name": "create_task", "description": "Alias of delegate_task (legacy compat). Graded delegation by duty boundary; expected_output required (acceptance accepted as fallback).",
 		"inputSchema": map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 			"title": map[string]interface{}{"type": "string"}, "assignee": map[string]interface{}{"type": "string", "enum": agentIDs},
@@ -318,13 +319,10 @@ func main() {
 	if len(agentTokens()) == 0 {
 		log.Fatal("no agent tokens set: set TASKBOARD_TOKEN_HOST etc. (or legacy TASKBOARD_ADMIN_TOKEN/TASKBOARD_AGENT_TOKEN)")
 	}
-	if os.Getenv("TASKBOARD_FILE_SECRET") == "" {
-		// Keep the derived fallback so a live board never breaks on
-		// upgrade (S-01), but make the weakness loud. upgrade.sh
-		// generates a real secret on the router; this warning should
-		// not appear in production.
-		log.Printf("WARNING: TASKBOARD_FILE_SECRET not set; using token-derived fallback secret (weak if legacy tokens are removed). Set a random >=32-byte TASKBOARD_FILE_SECRET in env.")
+	if err := resolveFileSecret(); err != nil {
+		log.Fatalf("file secret: %v", err)
 	}
+	log.Printf("file secret source: %s", secretSource)
 	if !legacyTokensEnabled() {
 		log.Printf("legacy token aliases disabled (TASKBOARD_LEGACY_TOKENS=0)")
 	}

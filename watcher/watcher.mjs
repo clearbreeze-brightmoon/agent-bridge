@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Watcher for taskboard 0.4.3: long-polls the router board (LAN),
+// Watcher for taskboard 0.4.4: long-polls the router board (LAN),
 // wakes local headless agents when a task is assigned to them.
 //
 // Agents (HandBrain-proven headless entries):
@@ -38,6 +38,7 @@ const TIMEOUT_MS = (parseInt(process.env.WATCH_TIMEOUT_MIN || "30", 10)) * 60 * 
 const LOG_FILE = process.env.WATCH_LOG || path.join(__dirname, "watcher.log");
 const STATE_FILE = process.env.WATCH_STATE || path.join(__dirname, "watcher-state.json");
 const CWD = process.env.WATCH_CWD || os.homedir();
+const HEARTBEAT_FILE = process.env.WATCH_HEARTBEAT || path.join(__dirname, "watcher-heartbeat.json");
 
 const DEFAULT_CMD = {
   worker: ["your-worker-cli", "-p", "{prompt}", "--output-format", "json"],
@@ -199,13 +200,33 @@ function wake(agent, task) {
   });
 }
 
+// Independent heartbeat (0.4.4): a 30s timer outside the poll loop
+// writes a heartbeat file the guard task can check. If the whole
+// process tree is killed (see watcher/README: Windows console host),
+// the file goes stale and the guard relaunches the watcher.
+let hbOk = 0, hbFail = 0;
+setInterval(() => {
+  try {
+    fs.writeFileSync(HEARTBEAT_FILE, JSON.stringify({
+      pid: process.pid, last_ok: new Date().toISOString(),
+      ok_count: ++hbOk, fail: hbFail,
+    }));
+  } catch (_) { hbFail++; }
+}, 30000).unref?.();
+// Uncaught errors: exit so the runner/guard restarts a clean process
+// instead of limping with corrupt in-memory state.
+process.on("uncaughtException", e => { log("uncaught: " + e.message); process.exit(1); });
+process.on("unhandledRejection", e => { log("unhandled rejection: " + (e && e.message)); process.exit(1); });
+
 async function watchAgent(agent) {
   if (!tokenFor(agent)) { log(`no token env for ${agent}, skipping (set TASKBOARD_TOKEN_${agent.toUpperCase()})`); return; }
   let cursor = state.cursors[agent] || 0;
+  let backoffMs = 10000;
   log(`watching ${agent} on ${BOARD}, cursor=${cursor}`);
   for (;;) {
     try {
       const r = await rpc(agent, "wait_tasks", { cursor, timeout_seconds: 55 });
+      backoffMs = 10000; // healthy poll resets backoff
       if (typeof r.cursor === "number" && r.cursor > cursor) {
         cursor = r.cursor;
         state.cursors[agent] = cursor;
@@ -220,8 +241,11 @@ async function watchAgent(agent) {
       // heartbeat presence (also surfaces pending count)
       rpc(agent, "heartbeat", { status: running[agent] ? "working" : "idle" }).catch(() => {});
     } catch (e) {
-      log(`${agent} poll error: ${e.message}; retry in 10s`);
-      await new Promise(r => setTimeout(r, 10000));
+      // Exponential backoff (10s -> 5min cap), never exit on poll
+      // errors: a board/network outage must not kill the watcher.
+      log(`${agent} poll error: ${e.message}; retry in ${backoffMs / 1000}s`);
+      await new Promise(r => setTimeout(r, backoffMs));
+      backoffMs = Math.min(backoffMs * 2, 300000);
     }
   }
 }

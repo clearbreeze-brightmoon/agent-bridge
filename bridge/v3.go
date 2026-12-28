@@ -1,6 +1,6 @@
 // Taskboard delegation layer: per-agent identity, graded delegation (duty boundaries,
 // not hierarchy), delegate/handoff/ask, two-gate acceptance
-// (verify + independent review data), claim/lease/fencing, presence,
+// (verify data + creator acceptance), claim/lease/fencing, presence,
 // append-only task_events with long-poll wake (wait_tasks).
 //
 // Roles:
@@ -753,6 +753,9 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 		if t.Status != "claimed" && t.Status != "working" {
 			return nil, fmt.Errorf("task not in claimed/working (status %s); claim first, in_review cannot be overwritten", t.Status)
 		}
+		if strings.TrimSpace(strArg(args, "result")) == "" || strings.TrimSpace(strArg(args, "evidence")) == "" {
+			return nil, fmt.Errorf("result and evidence must both be non-empty (evidence = verifiable proof: file paths, command output, numbers)")
+		}
 		t.Result = map[string]interface{}{
 			"agent": agent, "result": strArg(args, "result"),
 			"evidence": strArg(args, "evidence"), "unfinished": strArg(args, "unfinished"),
@@ -776,26 +779,40 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 			return nil, err
 		}
 		return map[string]interface{}{"submitted": t.ID, "status": t.Status, "next": "creator accept_task/reject_task"}, nil
-	case "submit_receipt": // legacy compat: direct done/blocked/failed
-		// Tightened (S-02): only the owner (claimed_by, falling back
-		// to assignee for unclaimed tasks) or host may receipt, only
-		// from a non-terminal status, status strictly enumerated.
-		// Previously any agent could receipt anyone's pending task.
-		if ownerOf(t) != agent && agent != "host" {
-			return nil, fmt.Errorf("not owner (owner %s); only owner or host can submit_receipt", ownerOf(t))
+	case "submit_receipt": // legacy compat, gates enforced since 0.4.5
+		// No longer a bypass: owner only, fencing_token required,
+		// claimed/working only, and "done" routes to in_review for
+		// creator acceptance like submit_result. blocked/failed
+		// remain direct (they claim no success). Host closes tasks
+		// via cancel_task, not by receipting others' work.
+		if ownerOf(t) != agent {
+			return nil, fmt.Errorf("not owner (owner %s); only the owner can submit_receipt", ownerOf(t))
 		}
-		if terminal(t.Status) {
-			return nil, fmt.Errorf("task already %s (terminal)", t.Status)
+		if err := checkFencing(t, args, true); err != nil {
+			return nil, err
+		}
+		if t.Status != "claimed" && t.Status != "working" {
+			return nil, fmt.Errorf("task not in claimed/working (status %s); claim first", t.Status)
 		}
 		st := strArg(args, "status")
 		if st != "done" && st != "blocked" && st != "failed" {
 			return nil, fmt.Errorf("invalid status %q (must be done|blocked|failed)", st)
+		}
+		if strings.TrimSpace(strArg(args, "result")) == "" || strings.TrimSpace(strArg(args, "evidence")) == "" {
+			return nil, fmt.Errorf("result and evidence must both be non-empty")
+		}
+		if st == "done" {
+			st = "in_review"
 		}
 		t.Status = st
 		if terminal(st) {
 			if err := eph.forgetTask(t.ID); err != nil {
 				log.Printf("forget steer %s: %v", t.ID, err)
 			}
+		}
+		if n := len(t.Attempts); n > 0 && t.Attempts[n-1].Outcome == "" {
+			t.Attempts[n-1].Outcome = "submitted"
+			t.Attempts[n-1].EndedAt = now()
 		}
 		t.Receipt = map[string]interface{}{
 			"agent": agent, "result": strArg(args, "result"),
@@ -823,7 +840,7 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 				return nil, fmt.Errorf("verify gate not passed: task has verify commands %v, submit verify_result{passed:true} first", t.Verify)
 			}
 		}
-		// Gate 2: independent review verdict.
+		// Gate 2: review verdict (creator acceptance; see README).
 		if verdict, _ := t.Review["verdict"].(string); verdict == "block" {
 			return nil, fmt.Errorf("review gate blocked: verdict=block, fix and resubmit")
 		}
@@ -938,7 +955,11 @@ func claimReply(t *Task) map[string]interface{} {
 }
 
 // waitTasks long-polls for events relevant to the caller. Runs WITHOUT mu
-// held; polls the DB file at low frequency (router-friendly).
+// held. Wake-up is event-driven (0.4.5): saveDB broadcasts on a
+// channel and waiters select on it, so an idle waiter costs one
+// cached loadDB per 5s safety tick (lease reaping + external-edit
+// detection) instead of a full ledger re-read+checksum every
+// 700ms, and event latency drops from ~350ms average to ~0.
 func waitTasks(args map[string]interface{}, agent string) (interface{}, error) {
 	cursor := numArg(args, "cursor")
 	timeout := numArg(args, "timeout_seconds")
@@ -951,6 +972,9 @@ func waitTasks(args map[string]interface{}, agent string) (interface{}, error) {
 	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
 	touchPresence(agent, "waiting", "")
 	for {
+		// Capture the broadcast channel BEFORE checking, so a save
+		// landing during the check still wakes us immediately.
+		changed := ledgerChanged()
 		mu.Lock()
 		db, err := loadDB()
 		if err == nil && reapExpiredLocked(db) {
@@ -999,7 +1023,14 @@ func waitTasks(args map[string]interface{}, agent string) (interface{}, error) {
 				"timed_out": len(events) == 0,
 			}, nil
 		}
-		time.Sleep(700 * time.Millisecond)
+		wait := time.Until(deadline)
+		if wait > 5*time.Second {
+			wait = 5 * time.Second // safety tick: reap leases, notice external edits
+		}
+		select {
+		case <-changed:
+		case <-time.After(wait):
+		}
 	}
 }
 

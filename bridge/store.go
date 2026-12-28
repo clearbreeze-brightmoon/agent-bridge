@@ -36,10 +36,100 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
 var saveMu sync.Mutex
+
+// Ledger change broadcast + read cache (0.4.5). wait_tasks used to
+// re-read + re-checksum the whole ledger every 700ms per waiter;
+// now saveDB closes ledgerChangedCh (broadcast wake) and waiters
+// select on it with a 5s safety tick (lease reaping / external
+// edits). The raw-bytes cache lets loadDB skip the file read and
+// checksum re-derivation when the ledger file is unchanged
+// (inode+mtime+size match): a hit still returns a fresh deep copy
+// (unmarshal of the cached bytes), so callers may mutate freely.
+// Any save error or stat mismatch drops the cache — correctness
+// never depends on it, only speed does.
+var (
+	notifyMu        sync.Mutex
+	ledgerChangedCh = make(chan struct{})
+	cacheMu         sync.Mutex
+	cacheRaw        []byte
+	cacheIno        uint64
+	cacheMtimeNs    int64
+	cacheSize       int64
+)
+
+// ledgerChanged returns the current broadcast channel; it is
+// closed (and replaced) on every successful saveDB.
+func ledgerChanged() <-chan struct{} {
+	notifyMu.Lock()
+	defer notifyMu.Unlock()
+	return ledgerChangedCh
+}
+
+func broadcastLedgerChanged() {
+	notifyMu.Lock()
+	close(ledgerChangedCh)
+	ledgerChangedCh = make(chan struct{})
+	notifyMu.Unlock()
+}
+
+func ledgerStatKey() (ino uint64, mtimeNs, size int64, ok bool) {
+	st, err := os.Stat(dbPath)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	if sys, isSys := st.Sys().(*syscall.Stat_t); isSys {
+		ino = sys.Ino
+	}
+	return ino, st.ModTime().UnixNano(), st.Size(), true
+}
+
+func cacheStore(raw []byte) {
+	ino, mtimeNs, size, ok := ledgerStatKey()
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if !ok {
+		cacheRaw = nil
+		return
+	}
+	cacheRaw = append([]byte(nil), raw...)
+	cacheIno, cacheMtimeNs, cacheSize = ino, mtimeNs, size
+}
+
+func cacheDrop() {
+	cacheMu.Lock()
+	cacheRaw = nil
+	cacheMu.Unlock()
+}
+
+// cacheLoad returns a deep copy of the cached ledger if the file
+// on disk is still exactly the cached generation.
+func cacheLoad() (*DB, bool) {
+	ino, mtimeNs, size, ok := ledgerStatKey()
+	if !ok {
+		return nil, false
+	}
+	cacheMu.Lock()
+	raw := cacheRaw
+	hit := raw != nil && ino == cacheIno && mtimeNs == cacheMtimeNs && size == cacheSize
+	cacheMu.Unlock()
+	if !hit {
+		return nil, false
+	}
+	var db DB
+	if err := json.Unmarshal(raw, &db); err != nil {
+		cacheDrop()
+		return nil, false
+	}
+	if db.Tasks == nil {
+		db.Tasks = []*Task{}
+	}
+	return &db, true
+}
 
 func bakPath() string  { return dbPath + ".bak" }
 func bak2Path() string { return dbPath + ".bak2" }
@@ -137,8 +227,12 @@ func loadDB() (*DB, error) {
 }
 
 func loadDBLocked() (*DB, error) {
-	db, _, err := readLedgerFile(dbPath)
+	if db, hit := cacheLoad(); hit {
+		return db, nil
+	}
+	db, raw, err := readLedgerFile(dbPath)
 	if err == nil {
+		cacheStore(raw)
 		return db, nil
 	}
 	mainErr := err
@@ -157,6 +251,7 @@ func loadDBLocked() (*DB, error) {
 		if werr := writeFileAtomic(dbPath, raw); werr != nil {
 			return nil, fmt.Errorf("restore %s: %w", filepath.Base(path), werr)
 		}
+		cacheStore(raw)
 		return db, nil
 	}
 	if os.IsNotExist(mainErr) {
@@ -224,6 +319,15 @@ func syncDir(dir string) error {
 // A failure before the final rename leaves the previous ledger
 // (or its backup) intact and is reported to the caller.
 func saveDB(db *DB) error {
+	err := saveDBInner(db)
+	if err != nil {
+		cacheDrop() // partial rotation: never serve stale bytes
+		return err
+	}
+	return nil
+}
+
+func saveDBInner(db *DB) error {
 	saveMu.Lock()
 	defer saveMu.Unlock()
 	db.Gen++
@@ -272,5 +376,10 @@ func saveDB(db *DB) error {
 		syncDir(filepath.Dir(dbPath))
 		return err
 	}
-	return syncDir(filepath.Dir(dbPath))
+	if err := syncDir(filepath.Dir(dbPath)); err != nil {
+		return err
+	}
+	cacheStore(b)
+	broadcastLedgerChanged()
+	return nil
 }

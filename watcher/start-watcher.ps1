@@ -25,5 +25,13 @@ if (-not $node) {
 if (-not $node) { Write-Host "node not found in PATH"; exit 1 }
 $nodeExe = if ($node -is [string]) { $node } else { $node.Source }
 
-Write-Host "Starting taskboard watcher with $nodeExe ..."
-& $nodeExe (Join-Path $here "watcher.mjs")
+# Runner loop (0.4.4): restart node on exit, log the exit code.
+# Install via install-watcher-task.ps1 so this console is hosted by
+# conhost --headless, not WindowsTerminal (host exit would kill the
+# whole tree with 0xC000013A; see that script).
+while ($true) {
+    Write-Host "Starting taskboard watcher with $nodeExe ..."
+    & $nodeExe (Join-Path $here "watcher.mjs")
+    Write-Host "watcher node exited code=$LASTEXITCODE; restart in 5s"
+    Start-Sleep -Seconds 5
+}

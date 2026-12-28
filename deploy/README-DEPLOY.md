@@ -1,11 +1,11 @@
-# agent-bridge 0.4.3 升级包（未部署、未 push，等确认）
+# agent-bridge 0.4.5 升级包
 
 ## 内容
 - `taskboard` — mipsle softfloat 静态二进制（-trimpath -ldflags="-s -w"）
   sha256: 见打包汇报（与源码包同源构建）
 - `upgrade.sh` — 新二进制 doctor 门禁（只读）→ 停 board 并确认
   进程退出 → 备份（含 .bak2）→ 替换 → 启动 → health 检查
-  version=0.4.3（端口读 env 的 `TASKBOARD_PORT`，不硬编码）→
+  version=0.4.5（端口读 env 的 `TASKBOARD_PORT`，不硬编码）→
   失败自动回滚（先杀新进程确认退出，再恢复二进制与数据，
   启动旧版并 health 验证；备份失败即停并重启旧版；
   保留最新 3 份备份）
@@ -19,7 +19,7 @@ TERM→KILL 升级处理），health 端口从 `$DEST/env` 的
 - `watcher.mjs` — 与源码包 `watcher/watcher.mjs` 同一份
   （rpc 超时、state 原子写、日志轮转+脱敏）
 
-源码包 `bridge-0.4.3-src.zip` 与本部署包同源：`deploy/upgrade.sh`、
+源码包 `bridge-0.4.5-src.zip` 与本部署包同源：`deploy/upgrade.sh`、
 `watcher/watcher.mjs`、`.env.example` 在两包中逐字节一致
 （打包时做文件清单+哈希自检）。
 
@@ -50,12 +50,42 @@ TERM→KILL 升级处理），health 端口从 `$DEST/env` 的
 回放清理至多一次压缩重写，均远低于 100MB/天。
 
 ## 部署（确认后）
-1. 传部署包目录到路由器 /tmp/bridge-0.4.3/
-2. 路由器上 `sh /tmp/bridge-0.4.3/upgrade.sh`
-3. 看到 `Upgrade OK (0.4.3)` 即成功；桌面 watcher 替换重启
-4. 删 /tmp/bridge-0.4.3
+1. 传部署包目录到路由器 /tmp/bridge-0.4.5/
+2. 路由器上 `sh /tmp/bridge-0.4.5/upgrade.sh`
+3. 看到 `Upgrade OK (0.4.5)` 即成功；桌面 watcher 替换重启
+4. 删 /tmp/bridge-0.4.5
 
 ## 回滚
 自动：doctor 或 health 失败自动恢复二进制与数据。手动：备份
 目录见 upgrade 输出，停服务后把备份拷回再启动。账本格式与
 0.4.2 兼容；steer.log 格式不变。
+
+## 0.4.5 变更（外部审查真缺陷修复 + 并发/等待性能）
+定位不变：可信 tailnet 家庭网络单操作者，不做多租户/ACL/HITL。
+1. 文件并发：上传/下载信号量各 1→各 8（env
+   TASKBOARD_UPLOAD_CONCURRENCY/TASKBOARD_DOWNLOAD_CONCURRENCY，
+   1-32）；单条限速 LAN 100MB/s、tailnet 50MB/s（env 可调，
+   负载熔断保留）；传输空闲 60s 超时释放槽位；429 不再烧
+   一次性 URL（先抢信号量后消费 nonce），同 URL 可重试。
+2. steer.log 上限自洽：压缩只在死事件占主导时（>256KiB 且
+   >2x 存活集）执行，不再每 append 全量重写；启动拒启线
+   4MiB→32MiB，高于合法上限约 19MB，合法积压不锁死启动。
+3. FILE_SECRET：env 未设时自动生成随机 secret 持久化
+   <data_dir>/file-secret（0600），删除 token 派生回退与假注释；
+   现网 env 已确认已设（64 字符非占位），升级无感。备份数据
+   目录时带上 file-secret。
+4. legacy submit_receipt 不再是旁路：owner+fencing 必填、
+   仅 claimed/working、done 转 in_review 走 creator 验收；
+   submit_result 强制 result/evidence 非空。
+5. wait_tasks 事件驱动唤醒（saveDB 广播 channel + 5s 安全
+   tick），替代 700ms 全量重读+checksum 轮询；loadDB 未变更
+   世代走缓存深拷贝，跳过读盘与校验和重算。
+6. 文档诚实化：可信网络定位、creator acceptance、host 内建
+   特权注明、Linux 构建声明、LICENSE 署名。
+
+## 0.4.4 变更
+- watcher 防复发：conhost --headless 宿主（避 WindowsTerminal
+  整树终止 0xC000013A）、30 秒心跳文件+每分钟 guard 守护、
+  轮询指数退避、runner 重启循环。见 watcher/README.md。
+- 文档：双栈 DNS 劫持（IPv6:53 同规格重定向）、reviewer 角色
+  纯 env 配置化。见 docs/playbook.md Operations notes。

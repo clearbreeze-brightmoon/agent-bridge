@@ -14,10 +14,20 @@
 //
 // Write budget: one line per steer/ack, <=~2.3KiB. Even 1,000
 // steers/day is <5MB/day, far under the 100MB/day router budget.
-// The log is compacted (rewritten with only live unacked messages,
-// tmp+rename) whenever it exceeds steerLogMax, so it never grows
-// unboundedly. TASKBOARD_STEER_LOG=off disables durability
-// (memory-only, pre-0.4.1 behavior); a path overrides the location.
+// TASKBOARD_STEER_LOG=off disables durability (memory-only,
+// pre-0.4.1 behavior); a path overrides the location.
+//
+// Capacity self-consistency (0.4.5): the legal live maximum is
+// trackedTaskCap(256) x steerQueueCap(16) messages of <=2KiB plus
+// 1024 tombstones ~= 9.4MB serialized. The pre-0.4.5 bounds were
+// incoherent: compaction triggered at 256KiB (so a large live set
+// was fully rewritten on EVERY append, blowing the write budget)
+// and startup refused logs over 4MiB (so a fully legal backlog
+// locked the board out at restart). Now compaction runs only when
+// the file is both over steerLogMax AND over twice the estimated
+// live bytes (dead events dominate), bounding rewrites to
+// O(log size) amortized; the startup refusal line sits above the
+// worst legal file size (~2x live max + one append ~= 19MB).
 package main
 
 import (
@@ -29,7 +39,8 @@ import (
 	"time"
 )
 
-const steerLogMax = 256 << 10 // compact above 256KiB
+const steerLogMax = 256 << 10        // minimum size before compaction is considered
+const steerLogRefuseBytes = 32 << 20 // startup refusal, above worst legal size (~19MB)
 
 type steerLogEvent struct {
 	Op      string    `json:"op"` // add|ack|forget
@@ -61,7 +72,11 @@ func (s *ephemeralStore) appendSteerLog(ev steerLogEvent) error {
 	// Compact BEFORE appending: the in-memory box does not yet
 	// contain an "add" being logged, so compacting after the
 	// append would rewrite the log without the new message.
-	if st, err := os.Stat(path); err == nil && st.Size() > steerLogMax {
+	if st, err := os.Stat(path); err == nil && st.Size() > steerLogMax &&
+		st.Size() > 2*s.liveSteerBytesLocked()+steerLogMax {
+		// Only compact when dead events dominate. If the live set
+		// itself is large, rewriting it on every append would
+		// write megabytes per steer for no shrinkage.
 		if err := s.compactSteerLogLocked(); err != nil {
 			return err
 		}
@@ -92,6 +107,22 @@ func (s *ephemeralStore) appendSteerLog(ev steerLogEvent) error {
 		return err
 	}
 	return f.Close()
+}
+
+// liveSteerBytesLocked estimates the serialized size of the live
+// set (unacked messages + tombstones) without marshaling it.
+// Per-message overhead covers JSON keys/ids/timestamps (~256B
+// measured); the estimate only gates compaction, so slack is fine.
+// Caller holds s.mu.
+func (s *ephemeralStore) liveSteerBytesLocked() int64 {
+	var n int64
+	for _, q := range s.steer {
+		for _, m := range q {
+			n += int64(len(m.Message)) + 256
+		}
+	}
+	n += int64(len(s.tomb)) * 160
+	return n
 }
 
 // compactSteerLogLocked rewrites the log with only live unacked
@@ -148,8 +179,8 @@ func (s *ephemeralStore) loadSteerLog() error {
 	if s.logPath == "" {
 		return nil
 	}
-	if st, err := os.Stat(s.logPath); err == nil && st.Size() > 4<<20 {
-		return fmt.Errorf("steer log oversized (%d bytes; compaction bound is %d) — refusing to start", st.Size(), steerLogMax)
+	if st, err := os.Stat(s.logPath); err == nil && st.Size() > steerLogRefuseBytes {
+		return fmt.Errorf("steer log oversized (%d bytes; legal maximum is ~19MB, refusal bound %d) — refusing to start", st.Size(), steerLogRefuseBytes)
 	}
 	data, err := os.ReadFile(s.logPath)
 	if os.IsNotExist(err) {

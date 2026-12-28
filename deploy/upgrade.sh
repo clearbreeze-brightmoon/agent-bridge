@@ -1,5 +1,5 @@
 #!/bin/sh
-# agent-bridge 0.4.3 upgrade (router; script revision 2026-12-27,
+# agent-bridge 0.4.5 upgrade (router; script revision 2026-12-27,
 # binary unchanged): doctor gate -> stop board -> backup -> replace
 # binary -> start -> health check -> auto-rollback.
 # Run on the router from the directory containing this script.
@@ -20,7 +20,7 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST="${TASKBOARD_DEST:-/mnt/data/taskboard}"
 INIT="${TASKBOARD_INIT:-/etc/init.d/taskboard}"
 DATE="$(date +%Y%m%d-%H%M%S)"
-BACKUP="$DEST/backup-pre-0.4.3-$DATE"
+BACKUP="$DEST/backup-pre-0.4.5-$DATE"
 KEEP_BACKUPS="${TASKBOARD_KEEP_BACKUPS:-3}"
 STOP_TIMEOUT="${TASKBOARD_STOP_TIMEOUT:-15}"
 HEALTH_TIMEOUT="${TASKBOARD_HEALTH_TIMEOUT:-30}"
@@ -128,7 +128,7 @@ echo "Board stopped."
 mkdir -p "$BACKUP" || { start_board; fail "cannot create backup dir $BACKUP; old board restarted"; }
 # Backup is mandatory: any copy failure aborts (old board restarted).
 backup_failed=""
-for f in taskboard tasks.json tasks.json.bak tasks.json.bak2 steer.log; do
+for f in taskboard tasks.json tasks.json.bak tasks.json.bak2 steer.log file-secret; do
   if [ -e "$DEST/$f" ]; then
     cp -a "$DEST/$f" "$BACKUP/" && [ -e "$BACKUP/$f" ] || backup_failed="$f"
     [ -n "$backup_failed" ] && break
@@ -151,13 +151,13 @@ if ! { cp "$SRC/taskboard" "$DEST/taskboard.new" && chmod 755 "$DEST/taskboard.n
 fi
 start_board
 
-if ! health_ok "0.4.3"; then
+if ! health_ok "0.4.5"; then
   echo "Health check failed on port $PORT, rolling back binary and data from $BACKUP" >&2
   # Kill the new process and confirm exit before restoring data.
   if ! stop_board; then
     fail "new board process did not exit; NOT restoring data under a live process, manual intervention needed (backup: $BACKUP)"
   fi
-  for f in taskboard tasks.json tasks.json.bak tasks.json.bak2 steer.log; do
+  for f in taskboard tasks.json tasks.json.bak tasks.json.bak2 steer.log file-secret; do
     if [ -e "$BACKUP/$f" ]; then
       cp -a "$BACKUP/$f" "$DEST/$f" || echo "WARN: rollback restore of $f failed" >&2
     else
@@ -178,4 +178,4 @@ fi
 ls -dt "$DEST"/backup-pre-* 2>/dev/null | tail -n "+$((KEEP_BACKUPS + 1))" | while read -r old; do
   case "$old" in "$DEST"/backup-pre-*) rm -rf "$old"; echo "Pruned old backup: $old";; esac
 done
-echo "Upgrade OK (0.4.3). Backup: $BACKUP"
+echo "Upgrade OK (0.4.5). Backup: $BACKUP"

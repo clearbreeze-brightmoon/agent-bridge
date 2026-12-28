@@ -2,8 +2,22 @@
 // PUT/GET on the same port with one-time HMAC-signed URLs.
 //
 // Router-first performance guardrails (user hard requirement):
-//   - rate limit per transfer: LAN 20MB/s, tailnet 1.5MB/s (env adjustable)
-//   - concurrency: max 1 upload + 1 download at a time, excess gets 429
+//   - rate limit per transfer: LAN 100MB/s, tailnet 50MB/s (env
+//     adjustable). LAN (5GHz WiFi / wired) does not consume the
+//     broadband line, so its cap sits near practical WiFi throughput.
+//     The tailnet cap (50MB/s = the full 400Mbps line) is effectively
+//     "run at whatever the path allows" — router CPU/memory headroom
+//     is ample, and the load circuit breaker below is the real guard:
+//     it halves the rate, then pauses, if router load climbs, so a
+//     transfer cannot drag down the router's day job.
+//   - concurrency: max 8 uploads + 8 downloads at a time (env
+//     TASKBOARD_UPLOAD_CONCURRENCY / TASKBOARD_DOWNLOAD_CONCURRENCY,
+//     clamped 1-32), excess gets 429; per-transfer rate caps unchanged,
+//     so aggregate throughput scales with concurrency while each
+//     transfer stays paced and load-shed
+//   - idle timeout: a transfer with no bytes moving for
+//     TASKBOARD_FILE_IDLE_TIMEOUT_SECONDS (default 60) is cut, so a
+//     slow/stuck peer cannot hold a concurrency slot forever
 //   - load circuit breaker: during transfer check /proc/loadavg every second;
 //     1-min load > 2.0 halves the rate, > 3.0 pauses the transfer (and aborts
 //     with a resumable error if load stays high); idle = no checks, no CPU
@@ -15,6 +29,7 @@ package main
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -49,15 +64,16 @@ var (
 	fileMaxBytes   = envInt64("TASKBOARD_FILE_MAX_MB", 200) << 20
 	fileQuotaBytes = quotaBytes()
 	fileTTL        = ttlDuration()
-	lanRateBps     = int64(envFloat("TASKBOARD_LAN_RATE_MB_S", 20) * 1024 * 1024)
-	tailRateBps    = int64(envFloat("TASKBOARD_TAILNET_RATE_MB_S", 1.5) * 1024 * 1024)
+	lanRateBps     = int64(envFloat("TASKBOARD_LAN_RATE_MB_S", 100) * 1024 * 1024)
+	tailRateBps    = int64(envFloat("TASKBOARD_TAILNET_RATE_MB_S", 50) * 1024 * 1024)
 	loadSlowAt     = envFloat("TASKBOARD_LOAD_SLOW", 2.0)
 	loadPauseAt    = envFloat("TASKBOARD_LOAD_PAUSE", 3.0)
 	pauseMaxSec    = envInt64("TASKBOARD_LOAD_PAUSE_MAX_SEC", 60)
 	cleanupEvery   = time.Duration(envInt64("TASKBOARD_FILE_CLEANUP_SECONDS", 3600)) * time.Second
 
-	uploadSem   = make(chan struct{}, 1)
-	downloadSem = make(chan struct{}, 1)
+	uploadSem   = make(chan struct{}, concurrencyCap("TASKBOARD_UPLOAD_CONCURRENCY", 8))
+	downloadSem = make(chan struct{}, concurrencyCap("TASKBOARD_DOWNLOAD_CONCURRENCY", 8))
+	fileIdleTO  = time.Duration(envInt64("TASKBOARD_FILE_IDLE_TIMEOUT_SECONDS", 60)) * time.Second
 
 	nonceMu sync.Mutex
 	nonces  = map[string]int64{} // nonce -> expiry unix
@@ -97,12 +113,110 @@ func envFloat(key string, def float64) float64 {
 	return def
 }
 
-func fileSecret() []byte {
-	if s := os.Getenv("TASKBOARD_FILE_SECRET"); s != "" {
-		return []byte(s)
+// concurrencyCap reads a transfer-concurrency env var, clamped to
+// [1,32]: 0/negative/garbage falls back to the default rather than
+// deadlocking every transfer or removing the guardrail entirely.
+func concurrencyCap(key string, def int64) int {
+	n := envInt64(key, def)
+	if n < 1 {
+		n = def
 	}
-	h := sha256.Sum256([]byte("taskboard-files:" + adminToken + ":" + agentToken))
-	return h[:]
+	if n > 32 {
+		n = 32
+	}
+	return int(n)
+}
+
+// File-relay / fencing secret resolution (0.4.5): env
+// TASKBOARD_FILE_SECRET wins; otherwise a random 32-byte secret is
+// generated once and persisted 0600 at <data_dir>/file-secret
+// (TASKBOARD_FILE_SECRET_FILE overrides the path), then reused
+// across restarts. The pre-0.4.5 fallback derived the secret from
+// the legacy tokens — with those removed it degenerated to a
+// publicly computable constant, making signed URLs and fencing
+// tokens forgeable by anyone who read the source. There is no
+// derived fallback anymore: if the secret can neither be read nor
+// generated, startup fails loudly (resolveFileSecret in main, and
+// fileSecret log.Fatal as the backstop) instead of running weak.
+var (
+	secretMu       sync.Mutex
+	resolvedSecret []byte
+	secretSource   string // env | file | generated
+)
+
+func fileSecretPath() string {
+	return envOr("TASKBOARD_FILE_SECRET_FILE", filepath.Join(dataDir, "file-secret"))
+}
+
+func resolveFileSecret() error {
+	secretMu.Lock()
+	defer secretMu.Unlock()
+	if resolvedSecret != nil {
+		return nil
+	}
+	if s := os.Getenv("TASKBOARD_FILE_SECRET"); s != "" {
+		resolvedSecret = []byte(s)
+		secretSource = "env"
+		return nil
+	}
+	path := fileSecretPath()
+	if b, err := os.ReadFile(path); err == nil {
+		if s := strings.TrimSpace(string(b)); len(s) >= 32 {
+			resolvedSecret = []byte(s)
+			secretSource = "file"
+			return nil
+		}
+		return fmt.Errorf("%s exists but is shorter than 32 bytes; replace it with a random secret or delete it to regenerate", path)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return fmt.Errorf("generate file secret: %w", err)
+	}
+	secret := hex.EncodeToString(raw)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	// O_EXCL: two boards racing first start must not end up with
+	// different secrets; the loser reads the winner's file.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		if os.IsExist(err) {
+			b, rerr := os.ReadFile(path)
+			if rerr == nil && len(strings.TrimSpace(string(b))) >= 32 {
+				resolvedSecret = []byte(strings.TrimSpace(string(b)))
+				secretSource = "file"
+				return nil
+			}
+		}
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	if _, err := f.WriteString(secret + "\n"); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return err
+	}
+	syncDir(filepath.Dir(path))
+	resolvedSecret = []byte(secret)
+	secretSource = "generated"
+	return nil
+}
+
+func fileSecret() []byte {
+	if err := resolveFileSecret(); err != nil {
+		log.Fatalf("file secret: %v", err)
+	}
+	return resolvedSecret
 }
 
 // nonceCap bounds the one-time nonce table (S-09): expired entries are
@@ -148,8 +262,12 @@ func signURL(host, fileID, op string) string {
 		host, fileID, op, exp, nonce, sig)
 }
 
-// verifySig checks signature + expiry and consumes the nonce (one-time).
-func verifySig(r *http.Request, fileID, op string) bool {
+// checkSig verifies signature + expiry + nonce existence WITHOUT
+// consuming the nonce. Handlers acquire a concurrency slot first
+// and only then consumeNonce: a 429 (all slots busy) must not burn
+// the one-time URL, or the client has to re-register for a fresh
+// URL after every contention (0.4.5 fix).
+func checkSig(r *http.Request, fileID, op string) bool {
 	q := r.URL.Query()
 	exp, err := strconv.ParseInt(q.Get("exp"), 10, 64)
 	if err != nil || time.Now().Unix() > exp || q.Get("op") != op {
@@ -164,10 +282,20 @@ func verifySig(r *http.Request, fileID, op string) bool {
 	nonceMu.Lock()
 	defer nonceMu.Unlock()
 	e, ok := nonces[q.Get("nonce")]
+	return ok && time.Now().Unix() <= e
+}
+
+// consumeNonce burns the one-time nonce. Call only after the
+// transfer slot is held and the transfer is actually starting.
+func consumeNonce(r *http.Request) bool {
+	nonce := r.URL.Query().Get("nonce")
+	nonceMu.Lock()
+	defer nonceMu.Unlock()
+	e, ok := nonces[nonce]
 	if !ok || time.Now().Unix() > e {
 		return false
 	}
-	delete(nonces, q.Get("nonce"))
+	delete(nonces, nonce)
 	return true
 }
 
@@ -273,7 +401,7 @@ func callFileTool(name string, args map[string]interface{}, role, host string) (
 		return map[string]interface{}{
 			"file_id": f.ID, "upload_url": signURL(host, f.ID, "upload"),
 			"method": "PUT", "url_expires_in_seconds": 600,
-			"note": "PUT raw bytes to upload_url (one-time). Rate limited; 429 means another transfer is running, retry later.",
+			"note": "PUT raw bytes to upload_url (one-time). Rate limited; 429 means concurrency is full and the URL was NOT consumed — retry the same URL.",
 		}, nil
 	case "list_files":
 		out := []map[string]interface{}{}
@@ -453,7 +581,7 @@ func getMeta(fileID string) *FileMeta {
 }
 
 func handleUpload(w http.ResponseWriter, r *http.Request, fileID string) {
-	if !verifySig(r, fileID, "upload") {
+	if !checkSig(r, fileID, "upload") {
 		writeJSON(w, 403, map[string]interface{}{"error": "invalid or expired signature"})
 		return
 	}
@@ -470,7 +598,12 @@ func handleUpload(w http.ResponseWriter, r *http.Request, fileID string) {
 	case uploadSem <- struct{}{}:
 		defer func() { <-uploadSem }()
 	default:
-		writeJSON(w, 429, map[string]interface{}{"error": "another upload in progress, retry later with a fresh upload_url"})
+		// Nonce NOT consumed: the same URL may be retried.
+		writeJSON(w, 429, map[string]interface{}{"error": "upload concurrency full, retry the same upload_url later"})
+		return
+	}
+	if !consumeNonce(r) {
+		writeJSON(w, 403, map[string]interface{}{"error": "invalid or expired signature"})
 		return
 	}
 	if err := os.MkdirAll(filesDir, 0700); err != nil {
@@ -488,7 +621,16 @@ func handleUpload(w http.ResponseWriter, r *http.Request, fileID string) {
 	buf := make([]byte, 32*1024)
 	var total int64
 	var fail error
+	rc := http.NewResponseController(w)
 	for {
+		// Idle timeout: no bytes for fileIdleTO cuts the transfer
+		// and frees the slot (slow/stuck peer guard). Reset before
+		// every Read; pacer sleeps happen after a successful read,
+		// so rate limiting never trips it. Unsupported transports
+		// (error) simply run without the deadline.
+		if fileIdleTO > 0 {
+			rc.SetReadDeadline(time.Now().Add(fileIdleTO))
+		}
 		n, rerr := r.Body.Read(buf)
 		if n > 0 {
 			total += int64(n)
@@ -569,7 +711,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request, fileID string) {
 }
 
 func handleDownload(w http.ResponseWriter, r *http.Request, fileID string) {
-	if !verifySig(r, fileID, "download") {
+	if !checkSig(r, fileID, "download") {
 		writeJSON(w, 403, map[string]interface{}{"error": "invalid or expired signature"})
 		return
 	}
@@ -587,7 +729,12 @@ func handleDownload(w http.ResponseWriter, r *http.Request, fileID string) {
 	case downloadSem <- struct{}{}:
 		defer func() { <-downloadSem }()
 	default:
-		writeJSON(w, 429, map[string]interface{}{"error": "another download in progress, retry later with a fresh download_url"})
+		// Nonce NOT consumed: the same URL may be retried.
+		writeJSON(w, 429, map[string]interface{}{"error": "download concurrency full, retry the same download_url later"})
+		return
+	}
+	if !consumeNonce(r) {
+		writeJSON(w, 403, map[string]interface{}{"error": "invalid or expired signature"})
 		return
 	}
 	f, err := os.Open(filepath.Join(filesDir, fileID))
@@ -636,6 +783,10 @@ func handleDownload(w http.ResponseWriter, r *http.Request, fileID string) {
 		}
 		n, rerr := f.Read(buf[:want])
 		if n > 0 {
+			if fileIdleTO > 0 {
+				// Idle timeout, reset per chunk (see handleUpload).
+				http.NewResponseController(w).SetWriteDeadline(time.Now().Add(fileIdleTO))
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return
 			}

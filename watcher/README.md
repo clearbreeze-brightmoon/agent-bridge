@@ -1,4 +1,4 @@
-# 桌面 Watcher（任务板 0.4.3 唤醒）
+# 桌面 Watcher（任务板 0.4.4 唤醒）
 
 常驻小进程：长轮询路由器任务板，有派给本机 agent 的单就用
 headless CLI 拉起它干活，不用人喊、不用开面板。
@@ -52,3 +52,17 @@ headless CLI 拉起它干活，不用人喊、不用开面板。
 - **prompt 要求长任务每 5 分钟 heartbeat 带 task_id 续 lease**，
   否则 15 分钟 lease 过期被回收、提交被拒
 - watcher 本身不执行任务内容，只拉起已登录的本地 CLI
+
+## 防复发（0.4.4）
+
+- **conhost headless 宿主**：Windows 11 默认终端委托会把计划任务的
+  隐藏 PowerShell 控制台托管进同一个 WindowsTerminal 进程，宿主
+  退出时整棵进程树以 0xC000013A 被杀，watcher 与 guard 同树一起
+  死、无法自愈。用 `install-watcher-task.ps1` 注册计划任务，
+  Action 走 `conhost.exe --headless`，彻底脱离该宿主。
+- **心跳+守护**：watcher 每 30 秒写 `watcher-heartbeat.json`；
+  guard 任务每分钟检查，超过 180 秒未更新就拉起 watcher；
+  watcher 任务本身每分钟重复触发（IgnoreNew），被整树终止后
+  60 秒内自动恢复。
+- **轮询退避**：板子/网络故障时指数退避（10 秒→5 分钟封顶），
+  永不因 poll 错误退出；未捕获异常则退出交给 runner 重启。

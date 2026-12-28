@@ -18,21 +18,37 @@ import (
 )
 
 var knownEnv = map[string]string{
-	"TASKBOARD_AGENTS":        "comma list of extra agent ids",
-	"TASKBOARD_STEER_AGENTS":  "comma list of steer-role agent ids",
-	"TASKBOARD_PORT":          "1-65535",
-	"TASKBOARD_DATA_DIR":      "path",
-	"TASKBOARD_DB":            "path to tasks.json",
-	"TASKBOARD_FILES_DIR":     "path",
-	"TASKBOARD_STEER_LOG":     "path or off",
-	"TASKBOARD_INSTANCE_LOCK": "on|off (single-instance flock)",
-	"TASKBOARD_NO_TSNET":      "0|1",
-	"TASKBOARD_LEGACY_TOKENS": "0|1",
-	"TASKBOARD_ADMIN_TOKEN":   "legacy host token",
-	"TASKBOARD_AGENT_TOKEN":   "legacy worker token",
-	"TASKBOARD_FILE_SECRET":   ">=32 bytes recommended",
-	"TS_HOSTNAME":             "tsnet hostname",
-	"TS_AUTHKEY":              "tsnet auth key",
+	"TASKBOARD_AGENTS":                    "comma list of extra agent ids",
+	"TASKBOARD_STEER_AGENTS":              "comma list of steer-role agent ids",
+	"TASKBOARD_PORT":                      "1-65535",
+	"TASKBOARD_DATA_DIR":                  "path",
+	"TASKBOARD_DB":                        "path to tasks.json",
+	"TASKBOARD_FILES_DIR":                 "path",
+	"TASKBOARD_STEER_LOG":                 "path or off",
+	"TASKBOARD_INSTANCE_LOCK":             "on|off (single-instance flock)",
+	"TASKBOARD_NO_TSNET":                  "0|1",
+	"TASKBOARD_LEGACY_TOKENS":             "0|1",
+	"TASKBOARD_ADMIN_TOKEN":               "legacy host token",
+	"TASKBOARD_AGENT_TOKEN":               "legacy worker token",
+	"TASKBOARD_FILE_SECRET":               ">=32 bytes; unset = auto-generated persisted secret",
+	"TASKBOARD_FILE_SECRET_FILE":          "path to persisted file secret (0600)",
+	"TASKBOARD_UPLOAD_CONCURRENCY":        "1-32, default 8",
+	"TASKBOARD_DOWNLOAD_CONCURRENCY":      "1-32, default 8",
+	"TASKBOARD_FILE_IDLE_TIMEOUT_SECONDS": "transfer idle timeout, default 60",
+	"TASKBOARD_LAN_RATE_MB_S":             "per-transfer LAN rate cap MB/s, default 100",
+	"TASKBOARD_TAILNET_RATE_MB_S":         "per-transfer tailnet rate cap MB/s, default 50",
+	"TASKBOARD_FILE_MAX_MB":               "max relay file size MB",
+	"TASKBOARD_FILE_QUOTA_GB":             "relay quota GB",
+	"TASKBOARD_FILE_QUOTA_MB":             "relay quota MB (overrides GB)",
+	"TASKBOARD_FILE_TTL_DAYS":             "relay file TTL days",
+	"TASKBOARD_FILE_TTL_SECONDS":          "relay file TTL seconds (overrides days)",
+	"TASKBOARD_FILE_CLEANUP_SECONDS":      "relay cleanup interval",
+	"TASKBOARD_LOAD_SLOW":                 "loadavg halving rate",
+	"TASKBOARD_LOAD_PAUSE":                "loadavg pausing transfers",
+	"TASKBOARD_LOAD_PAUSE_MAX_SEC":        "max load pause seconds",
+	"TASKBOARD_LEASE_SECONDS":             "claim lease seconds",
+	"TS_HOSTNAME":                         "tsnet hostname",
+	"TS_AUTHKEY":                          "tsnet auth key",
 }
 
 // validateEnvConfig returns (errors, warnings). getenv/environ are
@@ -43,6 +59,13 @@ func validateEnvConfig(lookup func(string) (string, bool), environ []string) ([]
 	if p := getenv("TASKBOARD_PORT"); p != "" {
 		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
 			errs = append(errs, fmt.Sprintf("TASKBOARD_PORT=%q: must be 1-65535", p))
+		}
+	}
+	for _, k := range []string{"TASKBOARD_UPLOAD_CONCURRENCY", "TASKBOARD_DOWNLOAD_CONCURRENCY"} {
+		if v := getenv(k); v != "" {
+			if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 32 {
+				errs = append(errs, fmt.Sprintf("%s=%q: must be 1-32", k, v))
+			}
 		}
 	}
 	for _, k := range []string{"TASKBOARD_NO_TSNET", "TASKBOARD_LEGACY_TOKENS"} {
@@ -138,6 +161,17 @@ func runDoctor(args []string) int {
 			steerState = p + " (not created yet)"
 		}
 	}
+	// Read-only secret state: doctor must not generate the secret
+	// (it gates upgrades while the old board is live); report only
+	// where it will come from. Never print the value.
+	secretState := "env"
+	if os.Getenv("TASKBOARD_FILE_SECRET") == "" {
+		if st, err := os.Stat(fileSecretPath()); err == nil {
+			secretState = fmt.Sprintf("persisted file %s (%d bytes)", fileSecretPath(), st.Size())
+		} else {
+			secretState = "will be auto-generated on first start at " + fileSecretPath()
+		}
+	}
 	matrix := map[string][]string{}
 	for from, targets := range delegateMatrix {
 		matrix[from] = targets
@@ -156,8 +190,8 @@ func runDoctor(args []string) int {
 		"port": port, "data_dir": dataDir, "db": dbPath, "db_state": dbState,
 		"backup_state": bakState, "backup2_state": bak2State,
 		"ledger_gen": ledgerGen, "instance_lock": instanceLockState(),
-		"steer_log": steerState,
-		"errors":    errs, "warnings": warns,
+		"steer_log": steerState, "file_secret": secretState,
+		"errors": errs, "warnings": warns,
 	}
 	report["tasks"] = ledgerTasks
 	if jsonOut {
@@ -169,7 +203,7 @@ func runDoctor(args []string) int {
 		fmt.Printf("delegate matrix: %v\nsteer roles: %v\n", matrix, steerRoleList())
 		fmt.Printf("port %s, data %s, db %s [%s gen=%d], backup [%s], backup2 [%s]\n", port, dataDir, dbPath, dbState, ledgerGen, bakState, bak2State)
 		fmt.Printf("instance lock: %s\n", instanceLockState())
-		fmt.Printf("steer log: %s\n", steerState)
+		fmt.Printf("steer log: %s\nfile secret: %s\n", steerState, secretState)
 		for _, w := range warns {
 			fmt.Println("warning:", w)
 		}

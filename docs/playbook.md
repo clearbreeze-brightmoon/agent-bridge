@@ -1,6 +1,6 @@
 # Playbook: Bridge + Local Hand-Brain Engine
 
-Applies to bridge version 0.4.3.
+Applies to bridge version 0.4.5.
 
 How to run a multi-agent system where a strong model plans, weaker/faster
 models execute, and the strong model accepts — across machines and
@@ -22,16 +22,23 @@ to each machine. The bridge speaks MCP, so any MCP-capable agent can join.
    - *Hand*: a headless CLI agent that edits code / runs commands in an
      isolated worktree (branch per task).
    - *Gate 1 (verify)*: deterministic check commands must all pass.
-   - *Gate 2 (independent review)*: a fresh, read-only reviewer session
-     must return `pass`; `block` sends the task back. Exit code 0 is
-     never sufficient evidence of completion.
+   - *Gate 2 (creator acceptance)*: the creator (or host) accepts or
+     rejects the submission; a review verdict of `block` in the
+     submission data also stops acceptance. Run a fresh, read-only
+     reviewer session before accepting when the stakes warrant it —
+     that discipline lives in your process, the bridge enforces only
+     who may accept (never the executor itself). Exit code 0 is never
+     sufficient evidence of completion.
 3. **Watcher (`watcher/`)** — wakes local headless agents when the board
    assigns them work; verifies afterwards that the task left `pending`.
 
 ## Roles and delegation
 
 - `host` — the organizer facing the user: turns requests into tasks,
-  dispatches, collects receipts, reports. Peer of `brain`, not above it.
+  dispatches, collects receipts, reports. Peer of `brain` in the
+  workflow, but a built-in privileged role in code (may accept/
+  reject/cancel/requeue/provide-input on any task, sees all events);
+  the privilege does not transfer if you rename or remove it.
 - `brain` — strong model: design, architecture, hard problems, review.
   Delegates implementation to `coder`/`worker`.
 - `coder` — mid/strong coding agent: implements, may delegate grunt work.
@@ -189,3 +196,39 @@ cross-location, long-running, or anything needing an audit trail.
 - Per-agent tokens + permission matrix; rotate on a schedule.
 - File relay is for artifacts, never secrets.
 - Human approval gates for spending money, publishing, or new permissions.
+
+## Operations notes (0.4.5)
+
+- **Trusted network only**: one operator, tailnet + trusted LAN.
+  Any token holder can read all tasks/files; gates are workflow
+  discipline, not a security boundary. Never expose publicly.
+- **File relay defaults**: 8 uploads + 8 downloads concurrent
+  (`TASKBOARD_UPLOAD_CONCURRENCY`/`TASKBOARD_DOWNLOAD_CONCURRENCY`),
+  per-transfer caps LAN 100MB/s / tailnet 50MB/s
+  (`TASKBOARD_LAN_RATE_MB_S`/`TASKBOARD_TAILNET_RATE_MB_S`), 60s idle
+  timeout frees stuck slots, 429 does not burn the one-time URL.
+  Load circuit breaker (halve, then pause) still guards the router.
+- **File secret**: env `TASKBOARD_FILE_SECRET`, else auto-generated
+  and persisted `0600` at `<data_dir>/file-secret`. Back up the data
+  dir including that file.
+- **Legacy submit_receipt** enforces owner+fencing+claimed/working
+  and routes `done` to `in_review`; `submit_result` requires
+  non-empty result and evidence.
+
+## Operations notes (0.4.4)
+
+- **Dual-stack DNS hijack**: if the router intercepts DNS for a
+  transparent proxy, intercept IPv6 DNS too, not only IPv4.
+  Enabling IPv6 direct routing while only hijacking IPv4:53 lets
+  phones resolve via the ISP IPv6 DNS, get poisoned answers, and
+  time out direct-connecting -- while IPv4-only desktops look fine.
+  Redirect IPv6:53 to the proxy DNS listener as well, then verify
+  both stacks after every proxy mode switch.
+- **Windows watcher host kill**: see watcher/README (conhost
+  --headless). A hidden console is still a console; whoever hosts
+  it can kill the whole tree.
+- **Reviewer role by config**: adding a reviewer agent is an env
+  change, no code: `TASKBOARD_AGENTS=reviewer`,
+  `TASKBOARD_DELEGATE_REVIEWER=worker,laptop`,
+  `TASKBOARD_STEER_AGENTS=host,reviewer`, plus its own token env.
+  Run `taskboard doctor` as the gate before restarting the board.
