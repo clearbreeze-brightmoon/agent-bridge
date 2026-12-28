@@ -18,9 +18,14 @@
 //   - idle timeout: a transfer with no bytes moving for
 //     TASKBOARD_FILE_IDLE_TIMEOUT_SECONDS (default 60) is cut, so a
 //     slow/stuck peer cannot hold a concurrency slot forever
-//   - load circuit breaker: during transfer check /proc/loadavg every second;
-//     1-min load > 2.0 halves the rate, > 3.0 pauses the transfer (and aborts
-//     with a resumable error if load stays high); idle = no checks, no CPU
+//   - load circuit breaker: during transfer, every second check both
+//     /proc/loadavg (1-min load > 2.0 halves the rate, > 3.0 pauses) and
+//     instantaneous CPU busy% from /proc/stat deltas (0.4.6: >85% halves,
+//     >95% pauses). loadavg is a minute-scale average and reacts seconds
+//     late when several streams saturate the dual-core SoC at once; the
+//     CPU sample reacts within ~1s so the stall window stays short.
+//     Pausing aborts with a resumable error if pressure stays high;
+//     idle = no checks, no CPU
 //   - streaming with fixed 32KB buffer, never whole file in memory
 //
 // Process-level guardrails (nice 10, ionice idle, GOMAXPROCS=1,
@@ -68,6 +73,8 @@ var (
 	tailRateBps    = int64(envFloat("TASKBOARD_TAILNET_RATE_MB_S", 50) * 1024 * 1024)
 	loadSlowAt     = envFloat("TASKBOARD_LOAD_SLOW", 2.0)
 	loadPauseAt    = envFloat("TASKBOARD_LOAD_PAUSE", 3.0)
+	cpuSlowPct     = envFloat("TASKBOARD_CPU_SLOW_PCT", 85)
+	cpuPausePct    = envFloat("TASKBOARD_CPU_PAUSE_PCT", 95)
 	pauseMaxSec    = envInt64("TASKBOARD_LOAD_PAUSE_MAX_SEC", 60)
 	cleanupEvery   = time.Duration(envInt64("TASKBOARD_FILE_CLEANUP_SECONDS", 3600)) * time.Second
 
@@ -484,6 +491,80 @@ func loadAvg1() float64 {
 	return f
 }
 
+// --- instantaneous CPU sampler (0.4.6) ---
+// Busy% across all cores from /proc/stat jiffy deltas. One shared
+// sampler for every pacer: at most one /proc read per 500ms no
+// matter how many transfers run, and zero cost while idle (only
+// called from pacer.wait during a transfer).
+
+var cpuSample struct {
+	sync.Mutex
+	total, idle uint64
+	at          time.Time
+	pct         float64
+	ok          bool
+}
+
+// parseCPUStat parses the aggregate "cpu" line of /proc/stat into
+// (total, idle+iowait) jiffies.
+func parseCPUStat(line string) (total, idle uint64, ok bool) {
+	f := strings.Fields(line)
+	if len(f) < 8 || f[0] != "cpu" {
+		return 0, 0, false
+	}
+	for i, s := range f[1:] {
+		v, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+		total += v
+		if i == 3 || i == 4 { // idle, iowait
+			idle += v
+		}
+	}
+	return total, idle, true
+}
+
+func cpuBusyBetween(prevTotal, prevIdle, total, idle uint64) (float64, bool) {
+	if total <= prevTotal {
+		return 0, false
+	}
+	dt := float64(total - prevTotal)
+	di := float64(idle - prevIdle)
+	if di < 0 || di > dt {
+		return 0, false
+	}
+	return (1 - di/dt) * 100, true
+}
+
+// cpuBusyPct returns busy% since the previous sample. ok=false on
+// the first call (seeds the baseline) or when /proc/stat is absent
+// (non-Linux dev machines): callers then rely on loadavg alone.
+func cpuBusyPct() (float64, bool) {
+	cpuSample.Lock()
+	defer cpuSample.Unlock()
+	if cpuSample.ok && time.Since(cpuSample.at) < 500*time.Millisecond {
+		return cpuSample.pct, true
+	}
+	b, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, false
+	}
+	line, _, _ := strings.Cut(string(b), "\n")
+	total, idle, ok := parseCPUStat(line)
+	if !ok {
+		return 0, false
+	}
+	pct, ok := cpuBusyBetween(cpuSample.total, cpuSample.idle, total, idle)
+	cpuSample.total, cpuSample.idle, cpuSample.at = total, idle, time.Now()
+	if !ok {
+		cpuSample.ok = false
+		return 0, false
+	}
+	cpuSample.pct, cpuSample.ok = pct, true
+	return pct, true
+}
+
 type pacer struct {
 	rateBps   int64
 	start     time.Time
@@ -508,15 +589,25 @@ func (p *pacer) wait(n int64) error {
 	p.sent += n
 	if time.Since(p.lastCheck) >= time.Second {
 		p.lastCheck = time.Now()
-		load := loadAvg1()
-		p.slow = load > loadSlowAt
-		if load > loadPauseAt {
+		// Either signal trips the breaker: loadavg (sustained
+		// pressure, slow to react) or instant CPU% (saturation
+		// right now, ~1s reaction). Whichever clears last wins.
+		pressured := func(slow bool) bool {
+			load := loadAvg1()
+			cpu, cpuOK := cpuBusyPct()
+			if slow {
+				return load > loadSlowAt || (cpuOK && cpu > cpuSlowPct)
+			}
+			return load > loadPauseAt || (cpuOK && cpu > cpuPausePct)
+		}
+		p.slow = pressured(true)
+		if pressured(false) {
 			paused := time.Now()
-			for loadAvg1() > loadPauseAt {
+			for pressured(false) {
 				if time.Since(paused) > time.Duration(pauseMaxSec)*time.Second {
-					return fmt.Errorf("router load too high (%.2f), transfer paused/aborted; retry later (download supports Range resume with a fresh URL)", loadAvg1())
+					return fmt.Errorf("router load too high (load %.2f), transfer paused/aborted; retry later (download supports Range resume with a fresh URL)", loadAvg1())
 				}
-				time.Sleep(2 * time.Second)
+				time.Sleep(time.Second)
 			}
 			p.start = p.start.Add(time.Since(paused)) // don't burst after pause
 		}

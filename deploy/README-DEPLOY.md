@@ -1,25 +1,23 @@
-# agent-bridge 0.4.5 升级包
+# agent-bridge 0.4.6 升级包
 
 ## 内容
 - `taskboard` — mipsle softfloat 静态二进制（-trimpath -ldflags="-s -w"）
   sha256: 见打包汇报（与源码包同源构建）
 - `upgrade.sh` — 新二进制 doctor 门禁（只读）→ 停 board 并确认
   进程退出 → 备份（含 .bak2）→ 替换 → 启动 → health 检查
-  version=0.4.5（端口读 env 的 `TASKBOARD_PORT`，不硬编码）→
+  version=0.4.6（端口读 env 的 `TASKBOARD_PORT`，不硬编码）→
   失败自动回滚（先杀新进程确认退出，再恢复二进制与数据，
   启动旧版并 health 验证；备份失败即停并重启旧版；
   保留最新 3 份备份）
 
-脚本修订（2026-12-27，二进制仍 0.4.3 不升版）：upgrade.sh
-停服务时序与 health 端口两处按外部复审条件修订——备份/回滚
-拷数据前先停进程并确认退出（init stop 后校验，残留进程
-TERM→KILL 升级处理），health 端口从 `$DEST/env` 的
-`TASKBOARD_PORT` 读取（未设才回退二进制默认 8931）。
+upgrade.sh 时序（0.4.3 起）：备份/回滚拷数据前先停进程并确认
+退出（init stop 后校验，残留进程 TERM→KILL 升级处理），health
+端口从 `$DEST/env` 的 `TASKBOARD_PORT` 读取（未设才回退 8931）。
 - `env.example` — 与源码包 `.env.example` 同一份
 - `watcher.mjs` — 与源码包 `watcher/watcher.mjs` 同一份
   （rpc 超时、state 原子写、日志轮转+脱敏）
 
-源码包 `bridge-0.4.5-src.zip` 与本部署包同源：`deploy/upgrade.sh`、
+源码包 `bridge-0.4.6-src.zip` 与本部署包同源：`deploy/upgrade.sh`、
 `watcher/watcher.mjs`、`.env.example` 在两包中逐字节一致
 （打包时做文件清单+哈希自检）。
 
@@ -50,15 +48,33 @@ TERM→KILL 升级处理），health 端口从 `$DEST/env` 的
 回放清理至多一次压缩重写，均远低于 100MB/天。
 
 ## 部署（确认后）
-1. 传部署包目录到路由器 /tmp/bridge-0.4.5/
-2. 路由器上 `sh /tmp/bridge-0.4.5/upgrade.sh`
-3. 看到 `Upgrade OK (0.4.5)` 即成功；桌面 watcher 替换重启
-4. 删 /tmp/bridge-0.4.5
+1. 传部署包目录到路由器 /tmp/bridge-0.4.6/
+2. 路由器上 `sh /tmp/bridge-0.4.6/upgrade.sh`
+3. 看到 `Upgrade OK (0.4.6)` 即成功；桌面 watcher 替换重启
+4. 删 /tmp/bridge-0.4.6
 
 ## 回滚
 自动：doctor 或 health 失败自动恢复二进制与数据。手动：备份
 目录见 upgrade 输出，停服务后把备份拷回再启动。账本格式与
 0.4.2 兼容；steer.log 格式不变。
+
+## 0.4.6 变更（watcher Windows 硬伤 + 瞬时 CPU 熔断 + 小修）
+1. watcher Windows spawn：去掉 shell:true（cmd 不转义，prompt
+   含空格被拆参、steer_pending>0 可触发重定向）；exe 直 spawn，
+   .cmd/.bat shim 经 cmd.exe /d /s /c + MSVC 规则逐参引用；
+   超时 taskkill /T /F 杀整棵进程树，不再留孤儿 CLI。
+2. 瞬时 CPU 熔断：传输中每秒采样 /proc/stat 全核 busy%
+   （共享采样器，500ms 内复用），>85% 限速减半、>95% 暂停
+   （env TASKBOARD_CPU_SLOW_PCT/PAUSE_PCT）；loadavg 熔断保留
+   兜底。双核被多条大流打满时约 1 秒反应，不等 loadavg
+   分钟级平均爬升。
+3. 小修：randomHex 改 crypto/rand（失败即拒启，不再时间戳
+   回退）；任务 ID 32→64 位 + 查重重试；heartbeat 续 lease
+   saveDB 失败如实报 lease_renewed=false + lease_renew_error；
+   blocked 禁 handoff（不再经 ack 复活绕 requeue 门）；
+   doctor 补 MAX_ATTEMPTS/DEPTH/HOPS/REJECTS 与 CPU 熔断 env
+   及数值校验；playbook verify 改口（推荐非强制）；版本残留
+   清理、watcher 版本统一 0.4.6。
 
 ## 0.4.5 变更（外部审查真缺陷修复 + 并发/等待性能）
 定位不变：可信 tailnet 家庭网络单操作者，不做多租户/ACL/HITL。

@@ -1,6 +1,6 @@
 # Playbook: Bridge + Local Hand-Brain Engine
 
-Applies to bridge version 0.4.5.
+Applies to bridge version 0.4.6.
 
 How to run a multi-agent system where a strong model plans, weaker/faster
 models execute, and the strong model accepts — across machines and
@@ -46,8 +46,12 @@ to each machine. The bridge speaks MCP, so any MCP-capable agent can join.
 - `server` — programs on a server (data pipelines, backends, monitors).
 
 Delegation depth is capped (3). Every delegated task must carry
-`expected_output` and a `verify` checklist — vague tasks are the top
-failure mode of multi-agent systems, so the bridge refuses them.
+`expected_output` — the bridge refuses tasks without one, because
+vague tasks are the top failure mode of multi-agent systems. A
+`verify` checklist is strongly recommended but optional in the
+bridge (it cannot run your checks for you); when present, the
+executor runs it locally and reports `verify_result` with the
+submission, and the creator weighs that at acceptance.
 
 ## Task lifecycle
 
@@ -197,7 +201,7 @@ cross-location, long-running, or anything needing an audit trail.
 - File relay is for artifacts, never secrets.
 - Human approval gates for spending money, publishing, or new permissions.
 
-## Operations notes (0.4.5)
+## Operations notes (0.4.6)
 
 - **Trusted network only**: one operator, tailnet + trusted LAN.
   Any token holder can read all tasks/files; gates are workflow

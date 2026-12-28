@@ -1,6 +1,6 @@
 # Agent Bridge — Lightweight, Distributed Multi-Agent Collaboration
 
-Version: 0.4.5
+Version: 0.4.6
 
 **A lightweight, distributed multi-agent collaboration system.**
 轻量化、分布式、多 agent 协同系统。

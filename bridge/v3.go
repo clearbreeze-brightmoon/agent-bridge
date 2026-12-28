@@ -434,8 +434,20 @@ func createTaskLocked(db *DB, args map[string]interface{}, agent, kind string) (
 	if title == "" || instructions == "" {
 		return nil, fmt.Errorf("title and instructions are required")
 	}
+	// 64-bit random id (0.4.6, was 32-bit) with collision retry:
+	// findTask returns the first match, so a duplicate id would
+	// silently alias two tasks.
+	taskID := ""
+	for i := 0; i < 100 && taskID == ""; i++ {
+		if cand := "task-" + randomHex(16); findTask(db, cand) == nil {
+			taskID = cand
+		}
+	}
+	if taskID == "" {
+		return nil, fmt.Errorf("could not mint a unique task id")
+	}
 	t := &Task{
-		ID: "task-" + randomHex(8), Title: title, Assignee: assignee,
+		ID: taskID, Title: title, Assignee: assignee,
 		Instructions: instructions, Constraints: strArg(args, "constraints"),
 		Acceptance: strArg(args, "acceptance"), ExpectedOutput: expected,
 		Verify: strListArg(args, "verify"), ParentID: parentID, Depth: depth,
@@ -540,12 +552,21 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 	case "heartbeat":
 		touchPresence(agent, strArg(args, "status"), strArg(args, "task_id"))
 		renewed := false
+		renewErr := ""
 		if tid := strArg(args, "task_id"); tid != "" {
 			if t := findTask(db, tid); t != nil && ownerOf(t) == agent &&
 				(t.Status == "claimed" || t.Status == "working") {
+				prev := t.LeaseExpiresUnix
 				t.LeaseExpiresUnix = time.Now().Unix() + leaseSeconds
-				saveDB(db)
-				renewed = true
+				// Report honestly (0.4.6): a failed save means the
+				// lease was NOT renewed on disk; claiming otherwise
+				// lets the executor work into a reaped lease.
+				if err := saveDB(db); err != nil {
+					t.LeaseExpiresUnix = prev
+					renewErr = err.Error()
+				} else {
+					renewed = true
+				}
 			}
 		}
 		pending := 0
@@ -557,10 +578,14 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 				pending++
 			}
 		}
-		return map[string]interface{}{
+		out := map[string]interface{}{
 			"ok": true, "agent": agent, "lease_renewed": renewed,
 			"pending_for_you": pending, "seq": db.Seq, "steer_pending": steerPendingFor(db, agent),
-		}, nil
+		}
+		if renewErr != "" {
+			out["lease_renew_error"] = renewErr
+		}
+		return out, nil
 	}
 
 	t := findTask(db, strArg(args, "task_id"))
@@ -643,7 +668,10 @@ func callDelegationTool(name string, args map[string]interface{}, agent string) 
 		if ownerOf(t) != agent && agent != "host" {
 			return nil, fmt.Errorf("only owner (%s) or host can handoff", ownerOf(t))
 		}
-		if terminal(t.Status) || t.Status == "in_review" || t.Status == "handoff_pending" {
+		// blocked included (0.4.6): it is not terminal(), so handoff
+		// used to resurrect a blocked task to pending via ack,
+		// bypassing the host/creator-only requeue gate.
+		if terminal(t.Status) || t.Status == "in_review" || t.Status == "handoff_pending" || t.Status == "blocked" {
 			return nil, fmt.Errorf("cannot handoff task in status %s", t.Status)
 		}
 		if t.HopCount >= maxHops {

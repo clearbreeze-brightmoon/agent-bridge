@@ -47,6 +47,12 @@ var knownEnv = map[string]string{
 	"TASKBOARD_LOAD_PAUSE":                "loadavg pausing transfers",
 	"TASKBOARD_LOAD_PAUSE_MAX_SEC":        "max load pause seconds",
 	"TASKBOARD_LEASE_SECONDS":             "claim lease seconds",
+	"TASKBOARD_MAX_ATTEMPTS":              "claim attempts before dead, default 3",
+	"TASKBOARD_MAX_DEPTH":                 "delegation depth cap, default 3",
+	"TASKBOARD_MAX_HOPS":                  "handoff hop cap, default 5",
+	"TASKBOARD_MAX_REJECTS":               "rejects before blocked, default 3",
+	"TASKBOARD_CPU_SLOW_PCT":              "instant CPU%% halving transfer rate, default 85",
+	"TASKBOARD_CPU_PAUSE_PCT":             "instant CPU%% pausing transfers, default 95",
 	"TS_HOSTNAME":                         "tsnet hostname",
 	"TS_AUTHKEY":                          "tsnet auth key",
 }
@@ -65,6 +71,20 @@ func validateEnvConfig(lookup func(string) (string, bool), environ []string) ([]
 		if v := getenv(k); v != "" {
 			if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 32 {
 				errs = append(errs, fmt.Sprintf("%s=%q: must be 1-32", k, v))
+			}
+		}
+	}
+	for _, k := range []string{"TASKBOARD_MAX_ATTEMPTS", "TASKBOARD_MAX_DEPTH", "TASKBOARD_MAX_HOPS", "TASKBOARD_MAX_REJECTS", "TASKBOARD_LEASE_SECONDS"} {
+		if v := getenv(k); v != "" {
+			if n, err := strconv.Atoi(v); err != nil || n < 1 {
+				errs = append(errs, fmt.Sprintf("%s=%q: must be a positive integer", k, v))
+			}
+		}
+	}
+	for _, k := range []string{"TASKBOARD_CPU_SLOW_PCT", "TASKBOARD_CPU_PAUSE_PCT"} {
+		if v := getenv(k); v != "" {
+			if n, err := strconv.ParseFloat(v, 64); err != nil || n <= 0 || n > 100 {
+				errs = append(errs, fmt.Sprintf("%s=%q: must be 1-100", k, v))
 			}
 		}
 	}

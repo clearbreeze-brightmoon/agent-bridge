@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Watcher for taskboard 0.4.4: long-polls the router board (LAN),
+// Watcher for taskboard 0.4.6: long-polls the router board (LAN),
 // wakes local headless agents when a task is assigned to them.
 //
 // Agents (HandBrain-proven headless entries):
@@ -28,7 +28,7 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -133,6 +133,43 @@ function childEnv(agent) {
   return env;
 }
 
+// --- Windows-safe spawn (0.4.6) ---
+// shell:true hands the argv to cmd.exe UNESCAPED: a prompt with
+// spaces is split into many args and "steer_pending>0" can trigger
+// output redirection. Instead: no shell at all for real executables;
+// for .cmd/.bat shims (npm-style CLIs, which Node refuses to spawn
+// directly) go through cmd.exe explicitly with every argument
+// quoted per MSVC rules and windowsVerbatimArguments, so cmd sees
+// exactly the argv we built. Inside double quotes cmd does not
+// treat >, <, &, |, ^ as operators.
+function quoteWinArg(arg) {
+  const s = String(arg);
+  if (s !== "" && !/[\s"&|<>^%]/.test(s)) return s;
+  // MSVC quoting: backslashes before a quote (or at the end) double,
+  // embedded quotes are backslash-escaped.
+  return '"' + s.replace(/(\\*)"/g, "$1$1\\\"").replace(/(\\+)$/, "$1$1") + '"';
+}
+function spawnAgent(argv, opts) {
+  if (process.platform !== "win32") return spawn(argv[0], argv.slice(1), opts);
+  if (/\.(exe|com)$/i.test(argv[0])) return spawn(argv[0], argv.slice(1), opts);
+  const cmdline = argv.map(quoteWinArg).join(" ");
+  return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", '"' + cmdline + '"'],
+    { ...opts, windowsVerbatimArguments: true });
+}
+// Kill the whole tree (0.4.6): child.kill() on Windows only kills
+// the cmd.exe wrapper and leaves the real CLI running orphaned.
+function killTree(child) {
+  if (!child || child.exitCode !== null) return;
+  if (process.platform === "win32" && child.pid) {
+    try {
+      const r = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"],
+        { windowsHide: true, timeout: 10000 });
+      if (r.status === 0) return;
+    } catch (_) {}
+  }
+  try { child.kill("SIGKILL"); } catch (_) {}
+}
+
 const running = {};   // agent -> child process (single-flight)
 const cooldown = {};  // agent -> timestamp
 const retries = {};   // task id -> wake attempts (max 3, then leave for human)
@@ -161,14 +198,14 @@ function wake(agent, task) {
   const argv = cmd.map(a => a.replace("{prompt}", prompt).replace("{task_id}", task.id));
   log(`waking ${agent} for ${task.id}: ${argv[0]} ...`);
   cooldown[agent] = Date.now();
-  const child = spawn(argv[0], argv.slice(1), {
-    cwd: CWD, shell: process.platform === "win32", windowsHide: true,
+  const child = spawnAgent(argv, {
+    cwd: CWD, windowsHide: true,
     env: childEnv(agent),
   });
   running[agent] = child;
   const killTimer = setTimeout(() => {
-    log(`${agent} timeout ${TIMEOUT_MS / 60000}min, killing (task ${task.id})`);
-    child.kill();
+    log(`${agent} timeout ${TIMEOUT_MS / 60000}min, killing tree (task ${task.id})`);
+    killTree(child);
   }, TIMEOUT_MS);
   let out = "";
   child.stdout.on("data", d => { out += d; if (out.length > 200000) out = out.slice(-200000); });

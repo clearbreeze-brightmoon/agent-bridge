@@ -14,10 +14,10 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -29,7 +29,7 @@ import (
 	"tailscale.com/tsnet"
 )
 
-const version = "0.4.5"
+const version = "0.4.6"
 
 // maxMCPBody caps /mcp request bodies (S-06): metadata only, file bytes
 // move over /files/, so 1MiB is generous and stops DB-bloat DoS.
@@ -128,16 +128,16 @@ func callTool(name string, args map[string]interface{}, agent, host string) (int
 	return callDelegationTool(name, args, agent)
 }
 
+// randomHex returns n hex chars from crypto/rand (0.4.6; the old
+// /dev/urandom read fell back to a timestamp that ignored n and was
+// not random at all). Entropy failure is fatal: IDs, nonces and
+// steer ids must never silently degrade to predictable values.
 func randomHex(n int) string {
-	b := make([]byte, n/2)
-	f, err := os.Open("/dev/urandom")
-	if err == nil {
-		defer f.Close()
-		if _, err := io.ReadFull(f, b); err == nil {
-			return fmt.Sprintf("%x", b)
-		}
+	b := make([]byte, (n+1)/2)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("crypto/rand unavailable, refusing to mint predictable ids: %v", err)
 	}
-	return fmt.Sprintf("%08x", time.Now().UnixNano()&0xffffffff)
+	return hex.EncodeToString(b)[:n]
 }
 
 var tools = []map[string]interface{}{
